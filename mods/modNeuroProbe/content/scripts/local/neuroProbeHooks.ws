@@ -233,9 +233,7 @@ function OnDialogChoiceTimeoutSet( timeOutPercent : float )
 function OnSubtitleAdded( id : int, speakerNameDisplayText : string, htmlString : string, alternativeUI : bool )
 {
 	wrappedMethod( id, speakerNameDisplayText, htmlString, alternativeUI );
-	// spoken lines in conversations and scenes: who says what
-	if( speakerNameDisplayText != "" )
-		NeuroProbe().Notify( NPClean( speakerNameDisplayText ) + ": " + NPClean( NeuroProbe().StripTags( htmlString ) ), true );
+	// not sent to Neuro: she hears the game's audio (the log line is for debugging only)
 	NeuroProbe().NPLog( "subtitle_added", "id=" + IntToString( id ) + ";speaker=" + NPClean( speakerNameDisplayText ) + ";text=" + NPClean( htmlString ) );
 }
 

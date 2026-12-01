@@ -975,7 +975,7 @@ function NPGwentLines( p : CNeuroProbe, s : NPGwentSnap ) : array< string >
 	t += ". Score: Geralt " + IntToString( s.myScore ) + " - opponent " + IntToString( s.oppScore );
 	t += ". Cards in hand: Geralt " + IntToString( s.hand.Size() ) + ", opponent " + IntToString( s.oppHand ) + ".";
 	if( s.phase == "Mulligan" )
-		t += " Redraw phase: neuro_gwent_keep() keeps this hand.";
+		t += " Redraw phase: neuro_gwent_pick(h) sends card h back for a new one (2 at most), neuro_gwent_keep() keeps the hand.";
 	else if( s.myTurn )
 		t += " Geralt's turn.";
 	else if( s.phase == "PlayerTurn" )
@@ -1049,7 +1049,7 @@ function NPGwentLines( p : CNeuroProbe, s : NPGwentSnap ) : array< string >
 		if( found )
 			t += "Leader: " + NPGwentLeaderText( p, cdef );
 		if( s.leaderReady )
-			t += " (unused; triggering it needs a confirm press the mod can't do yet)";
+			t += " (unused: neuro_gwent_ability() uses it)";
 		else
 			t += " (used)";
 	}
@@ -1080,7 +1080,7 @@ function NPGwentHint( s : NPGwentSnap ) : string
 	if( !s.ok )
 		return "";
 	if( s.phase == "Mulligan" )
-		return "A good opening hand has spies, medics and strong units. Keep it with neuro_gwent_keep().";
+		return "A good opening hand has spies, medics and strong units. Redraw a weak card with neuro_gwent_pick(h), or keep the hand with neuro_gwent_keep().";
 	if( !s.myTurn || s.mePassed )
 		return "";
 	nilf = NPGwentSelected() == GwintFaction_Nilfgaard;
@@ -1161,7 +1161,6 @@ function NPGwentNudge( header : string )
 	var s : NPGwentSnap;
 	var lines : array< string >;
 	var i : int;
-	var tip : string;
 
 	p = NeuroProbe();
 	s = NPGwentSnapshot();
@@ -1178,9 +1177,6 @@ function NPGwentNudge( header : string )
 		else
 			p.Notify( lines[i] );
 	}
-	tip = NPGwentHint( s );
-	if( tip != "" )
-		p.Notify( "Hint: " + tip );
 }
 
 // Turn/round sounds are the only events Flash sends during a match.
@@ -1235,6 +1231,9 @@ function NPGwentStart( p : CNeuroProbe, c : NPGwentCard, holder : string, target
 	tap = hand.GetMemberFlashFunction( "handleTapOrLeftClick" );
 	if( tap )
 		tap.InvokeSelf();
+	if( holder == "confirm" )
+		p.pressKey = "enter";
+	p.gwentPendAt = p.WallNow();
 	p.gwentPendHolder = holder;
 	p.gwentPendTarget = target;
 	p.gwentPendTries = 0;
@@ -1253,6 +1252,7 @@ function NPGwentTick()
 	var i, idx : int;
 
 	p = NeuroProbe();
+	NPGwentDialogTick( p );
 	if( p.gwentPendHolder == "" )
 		return;
 	board = NPGwentBoard();
@@ -1271,6 +1271,17 @@ function NPGwentTick()
 		p.gwentPendHolder = "";
 		return;
 	}
+	if( p.gwentPendHolder == "confirm" )
+	{
+		if( p.WallNow() - p.gwentPendAt > 8.0 )
+		{
+			p.Notify( "gwent: " + p.gwentPendText + " is still waiting for its confirm (Enter applies, Esc puts it back)" );
+			p.gwentPendHolder = "";
+		}
+		else
+			p.gwentPendTries = 1;		// so the "Played" message follows once it lands
+		return;
+	}
 	if( p.gwentPendTries >= 30 )
 	{
 		p.Notify( "gwent: " + p.gwentPendText + " got stuck (Esc puts the card back)" );
@@ -1287,7 +1298,10 @@ function NPGwentTick()
 				idx = cards[i].slot;
 		}
 	}
-	holder = board.GetMemberFlashObject( p.gwentPendHolder );
+	if( p.gwentPendHolder == "confirm" )
+		holder = NULL;
+	else
+		holder = board.GetMemberFlashObject( p.gwentPendHolder );
 	if( holder )
 	{
 		holder.SetMemberFlashInt( "selectedCardIdx", idx );	// -1: the row itself
@@ -1305,7 +1319,7 @@ function NPGwentCanAct( p : CNeuroProbe, s : NPGwentSnap ) : string
 	if( !s.ok )
 		return "no Gwent match is open";
 	if( s.phase == "Mulligan" )
-		return "first keep your starting hand: neuro_gwent_keep()";
+		return "first finish the redraw: neuro_gwent_pick(h) or neuro_gwent_keep()";
 	if( !s.myTurn )
 		return "it's not Geralt's turn";
 	if( s.mePassed )
@@ -1356,12 +1370,12 @@ exec function neuro_gwent_play( h : int, optional row : name )
 		c = s.hand[i];
 		desc = NPClean( c.title );
 		r = NPGwentRowOf( row );
-		if( NPGwentHas( c, 16384 ) || NPGwentHas( c, 2048 ) )
-			why = desc + " needs a confirm press, which the mod can't do yet";
+		if( NPGwentHas( c, 16384 ) )
+			why = "the leader isn't played from the hand: neuro_gwent_ability() uses its ability";
+		else if( NPGwentHas( c, 2048 ) )
+			holder = "confirm";		// Scorch: tapped into the confirm view, the bridge presses Enter
 		else if( NPGwentHasFx( c, 26 ) )
 			why = "a decoy swaps with one of your cards: neuro_gwent_decoy(h, b)";
-		else if( NPGwentHasFx( c, 33 ) && NPGwentGraveUnits( s ) > 0 )
-			why = "a medic opens a pick-a-card window the mod can't answer yet (your discard pile has units)";
 		else if( NPGwentHas( c, 16 ) )
 			holder = "mcWeather";
 		else if( NPGwentHas( c, 64 ) )
@@ -1560,4 +1574,225 @@ function NPGwentSelfTest() : string
 	if( fails == "" )
 		return "Gwent hint selftest passed (3 boards)";
 	return "GWENT HINT SELFTEST FAILED:" + fails;
+}
+
+// ------------------------------------------------------------------ card choice dialog
+// The game's pick-a-card window (the opening redraw, a medic's revive, some leaders). Only public
+// Flash members work from script (private ones read as defaults, private functions aren't found),
+// and calls take scalars only, so its accept can't be called: the mod moves the window's selection
+// through the public selectedIndex and the bridge presses Enter once (state line press=enter).
+
+@addField(CNeuroProbe) public var gwentDlgTold : bool;
+@addField(CNeuroProbe) public var gwentPendAt : float;		// real time a play started (confirm view: waits for the bridge's Enter)
+
+// The open choice window, or NULL.
+function NPGwentDialog() : CScriptedFlashObject
+{
+	var flow, dlg : CScriptedFlashObject;
+
+	flow = NPGwentFlow();
+	if( !flow )
+		return NULL;
+	dlg = flow.GetMemberFlashObject( "mcChoiceDialog" );
+	if( !dlg || !dlg.GetMemberFlashBool( "visible" ) )
+		return NULL;
+	return dlg;
+}
+
+// The cards on offer, in the window's order. In the redraw the window's data goes stale after a
+// swap (the slot shows the new card, the data still the old one), but its order is the hand's,
+// so the hand gives the names; other windows get fresh data each time they open.
+function NPGwentChoiceTitles( dlg : CScriptedFlashObject ) : array< string >
+{
+	var car, o, tpl, inst : CScriptedFlashObject;
+	var data : CScriptedFlashArray;
+	var cdef : SCardDefinition;
+	var s : NPGwentSnap;
+	var res : array< string >;
+	var i : int;
+	var t : string;
+
+	if( !dlg )
+		return res;
+	if( NPGwentState() == "Mulligan" )
+	{
+		s = NPGwentSnapshot();
+		for( i = 0; i < s.hand.Size(); i += 1 )
+			res.PushBack( NPGwentCardLine( s.hand[i] ) );
+		return res;
+	}
+	car = dlg.GetMemberFlashObject( "cardsCarousel" );
+	if( car )
+		data = car.GetMemberFlashArray( "data" );
+	if( !data )
+		return res;
+	for( i = 0; i < data.GetLength() && i < 40; i += 1 )
+	{
+		t = "";
+		o = data.GetElementFlashObject( i );
+		if( o )
+		{
+			tpl = o.GetMemberFlashObject( "templateRef" );
+			inst = o.GetMemberFlashObject( "cardInstance" );
+			if( !tpl && inst )
+				tpl = inst.GetMemberFlashObject( "templateRef" );
+			if( tpl )
+				t = NPClean( tpl.GetMemberFlashString( "title" ) ) + " " + IntToString( tpl.GetMemberFlashInt( "power" ) );
+		}
+		else if( NPGwent().GetGwentCardByIndex( data.GetElementFlashInt( i ), cdef ) )
+			t = NPGwentCardText( cdef );
+		if( t == "" )
+			t = "?";
+		res.PushBack( t );
+	}
+	return res;
+}
+
+function NPGwentChoicesText( dlg : CScriptedFlashObject ) : string
+{
+	var titles : array< string >;
+	var i : int;
+	var t : string;
+
+	titles = NPGwentChoiceTitles( dlg );
+	t = NPFlashText( dlg, "txtCarouselMessage" );
+	if( t == "" )
+		t = "Choose a card";
+	t += ":";
+	for( i = 0; i < titles.Size(); i += 1 )
+		t += "<br>[c" + IntToString( i ) + "] " + titles[i];
+	return t;
+}
+
+// Called from NPGwentTick: a window opening mid-match (medic, leader) is announced once.
+function NPGwentDialogTick( p : CNeuroProbe )
+{
+	var dlg : CScriptedFlashObject;
+
+	dlg = NPGwentDialog();
+	if( dlg && NPGwentState() != "Mulligan" )
+	{
+		if( !p.gwentDlgTold )
+		{
+			p.gwentDlgTold = true;
+			p.Notify( "Gwent: " + NPGwentChoicesText( dlg ) + "<br>neuro_gwent_pick(c) chooses one" );
+		}
+	}
+	else
+		p.gwentDlgTold = false;
+}
+
+// neuro_gwent_choices: what the open pick-a-card window offers, numbered c0, c1, ...
+exec function neuro_gwent_choices()
+{
+	var dlg : CScriptedFlashObject;
+
+	dlg = NPGwentDialog();
+	if( !dlg )
+		NeuroProbe().Notify( "gwent: no card choice is open" );
+	else
+		NeuroProbe().Notify( NPGwentChoicesText( dlg ) + "<br>neuro_gwent_pick(c) chooses one" );
+}
+
+// neuro_gwent_pick(c): choose card c in the open window (in the redraw: send card c back; c is
+// the hand number there).
+exec function neuro_gwent_pick( c : int )
+{
+	var p : CNeuroProbe;
+	var dlg, car : CScriptedFlashObject;
+	var titles : array< string >;
+
+	p = NeuroProbe();
+	dlg = NPGwentDialog();
+	if( !dlg )
+	{
+		p.Notify( "gwent: no card choice is open" );
+		return;
+	}
+	titles = NPGwentChoiceTitles( dlg );
+	if( c < 0 || c >= titles.Size() )
+	{
+		p.Notify( "gwent: no c" + IntToString( c ) + " (" + IntToString( titles.Size() ) + " cards on offer)" );
+		return;
+	}
+	car = dlg.GetMemberFlashObject( "cardsCarousel" );
+	if( !car )
+	{
+		p.Notify( "gwent: the card window has no list" );
+		return;
+	}
+	car.SetMemberFlashInt( "selectedIndex", c );
+	if( car.GetMemberFlashInt( "selectedIndex" ) != c )
+	{
+		p.Notify( "gwent: couldn't select c" + IntToString( c ) );
+		return;
+	}
+	p.pressKey = "enter";		// the bridge confirms it (the window's own accept is private)
+	if( NPGwentState() == "Mulligan" )
+		p.Notify( "Redrawing " + titles[c] + " (it goes back into the deck)" );
+	else
+		p.Notify( "Picked " + titles[c] );
+}
+
+// neuro_gwent_ability: use the leader's once-a-match ability (tap it, the bridge confirms with Enter).
+exec function neuro_gwent_ability()
+{
+	var p : CNeuroProbe;
+	var s : NPGwentSnap;
+	var board, lead : CScriptedFlashObject;
+	var tap : CScriptedFlashFunction;
+	var why : string;
+
+	p = NeuroProbe();
+	NPGwentTick();
+	s = NPGwentSnapshot();
+	why = NPGwentCanAct( p, s );
+	if( why == "" && !s.hasLeader )
+		why = "Geralt has no leader card";
+	else if( why == "" && !s.leaderReady )
+		why = "the leader's ability is used up (or can't be used right now)";
+	if( why != "" )
+	{
+		p.Notify( "gwent: " + why );
+		return;
+	}
+	board = NPGwentBoard();
+	if( board )
+		lead = board.GetMemberFlashObject( "mcP1LeaderHolder" );
+	if( lead )
+	{
+		lead.SetMemberFlashInt( "selectedCardIdx", 0 );
+		tap = lead.GetMemberFlashFunction( "handleTapOrLeftClick" );
+	}
+	if( !tap )
+	{
+		p.Notify( "gwent: couldn't reach the leader card" );
+		return;
+	}
+	tap.InvokeSelf();
+	p.pressKey = "enter";
+	p.gwentPendAt = p.WallNow();
+	p.gwentPendHolder = "confirm";
+	p.gwentPendTarget = -1;
+	p.gwentPendTries = 0;
+	p.gwentPendText = "the leader's ability";
+	p.Notify( "Using the leader's ability" );
+}
+
+// neuro_gwent_hint: a tip for the current board, only when she asks (it used to come with every update).
+exec function neuro_gwent_hint()
+{
+	var s : NPGwentSnap;
+	var tip : string;
+
+	s = NPGwentSnapshot();
+	if( !s.ok )
+	{
+		NeuroProbe().Notify( "gwent: no Gwent match is open" );
+		return;
+	}
+	tip = NPGwentHint( s );
+	if( tip == "" )
+		tip = "nothing to suggest right now";
+	NeuroProbe().Notify( "Hint: " + tip );
 }

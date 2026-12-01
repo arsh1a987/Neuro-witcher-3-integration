@@ -10,9 +10,11 @@ Run:
 How it works:
     - Each Neuro action is one neuro_* exec command of the mod. The argument types are read from the
       mod's own exec signatures, so the schema always matches the scripts.
+    - TW3SE is required by modNeuroProbe for TW3SE_Lua and its AI-route fallback.
     - The debug port only returns what a command logs, so the bridge polls neuro_poll(after) about
       once a second: new notifications (numbered, never sent twice) plus one state line
       (player, combat, dialogue, menus...). The state picks which actions are registered.
+    - The bridge also services paused menus and prioritizes low-health recovery.
     - A command's own notifications become its action/result; everything else becomes context.
 """
 import asyncio, json, os, re, struct, sys, time
@@ -26,6 +28,12 @@ IDLE_FORCE_SECS = 120.0     # exploring with no action for this long: ask her wh
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPTS = os.environ.get("NEURO_PROBE_SCRIPTS",
                          os.path.join(HERE, "..", "mods", "modNeuroProbe", "content", "scripts", "local"))
+
+
+def blen(s):
+    """Length as the game counts it: its StrLen/StrMid work in UTF-8 bytes ("Sile" with an accent is 5),
+    so a notification with an accented name never looked complete when counted in characters."""
+    return len(s.encode("utf-8"))
 
 
 def log(*a):
@@ -162,6 +170,11 @@ class Game:
             try:
                 return await asyncio.wait_for(self.replies.get(), timeout)
             except asyncio.TimeoutError:
+                task = self.task
+                log("game command timed out; reconnecting to discard any late reply:", cmd[:100])
+                self.close()
+                if task and task is not asyncio.current_task():
+                    await task
                 return None
 
 
@@ -172,6 +185,7 @@ class Game:
 SIGNS = ["igni", "aard", "quen", "yrden", "axii"]
 DIRS = ["left", "right", "forward", "back"]
 STYLES = ["auto", "direct", "road", "explore"]
+STANCES = ["aggressive", "defensive", "signs"]
 FACTIONS = ["northern", "nilfgaard", "scoiatael", "monsters", "skellige"]
 ROWS = ["close", "ranged", "siege"]
 
@@ -184,13 +198,15 @@ ACTIONS = {
     "places": ("E", "List map places nearby (villages, camps, caves) as p<number>. Use the number with go.", {}, ""),
     "go": ("E", "Travel to place p<id> from places. rs: auto, direct, road or explore (optional).", {"rs": STYLES}, ""),
     "explore": ("E", "Walk to the nearest place on the map not visited yet.", {}, ""),
-    "stop": ("EC", "Stop walking, fighting or whatever you are doing.", {}, ""),
+    "stop": ("ECL", "Stop walking, fighting or whatever you are doing.", {}, ""),
+    "escape_hazard": ("ECT", "Run away from the nearest beehive while bee-swarm damage is active.", {}, "g"),
     "unstuck": ("E", "Wiggle free when stuck on terrain, then retry the last walk.", {}, ""),
     "resume_walk": ("E", "Continue the walk a fight interrupted (same destination, talk or loot at the end).", {}, ""),
     "dive": ("E", "Dive under water (while swimming).", {}, ""),
     "surface": ("E", "Swim back up for air.", {}, ""),
     "containers": ("E", "List chests, bodies and other lootable containers nearby, with ids.", {}, ""),
     "loot": ("E", "Walk to container id and open it.", {}, ""),
+    "loot_sweep": ("E", "Loot every container and body within radius metres (default 12, max 15), nearest first, taking everything; skips locked ones and anything that would be stealing. One summary of the haul at the end; a fight or any other command stops it.", {}, ""),
     "talk": ("E", "Walk to person id from nearby and talk to them.", {}, ""),
     "talk_name": ("E", "Find and talk to someone by name or role, e.g. blacksmith or innkeeper.", {}, ""),
     "quests": ("E", "List your quests and the tracked objective.", {}, ""),
@@ -219,10 +235,10 @@ ACTIONS = {
     "dismount": ("E", "Get off the horse.", {}, ""),
     "gallop": ("E", "While riding: true for full speed (tires the horse), false for a normal gallop.", {}, ""),
     # supplies and gear
-    "eat": ("EMC", "Eat or drink item id from inventory: HP refills over a while.", {}, "g"),
+    "eat": ("EMC", "Eat a FOOD item by its inventory id. Do not use for potions; use drink with the quick-slot number shown by potions.", {}, "g"),
     "oil": ("EM", "Put blade oil id on a sword (sword: steel or silver, optional).", {"sword": ["steel", "silver"]}, "g"),
     "rune": ("EM", "Socket rune id into sword item id (glyphs into armor). Permanent.", {}, "g"),
-    "quickslot": ("EM", "Put potion, food or drink id into quick slot 1-4 (drink uses these).", {}, "g"),
+    "quickslot": ("EM", "Put an item from inventory into quick slot 1-4. The number in potions is the slot number used by drink, not the inventory id.", {}, "g"),
     "crafts": ("E", "What the blacksmith or armorer next to you can make from your diagrams.", {}, "g"),
     "craft": ("E", "Have item id from crafts made (costs materials and crowns).", {}, "g"),
     # character (exploring or in a menu)
@@ -235,15 +251,16 @@ ACTIONS = {
     "learn": ("EM", "Learn skill id, optionally putting it in slot.", {}, "g"),
     "slot_skill": ("EM", "Put skill id in slot.", {}, "g"),
     "alchemy": ("EM", "Potions and oils you can brew (which = all lists every recipe).", {"which": ["all"]}, "g"),
-    "brew": ("EM", "Brew recipe id from alchemy.", {}, "g"),
+    "brew": ("EM", "Brew recipe id from alchemy, only ones marked 'can brew' ('already have it' potions refill when meditating).", {}, "g"),
     "mutagens": ("EM", "Mutagen slots and the mutagens you have.", {}, "g"),
     "slot_mutagen": ("EM", "Put mutagen id in slot.", {}, "g"),
     "remove_mutagen": ("EM", "Take the mutagen out of slot.", {}, "g"),
-    "potions": ("EMC", "Potions in the quick slots, charges and toxicity.", {}, "g"),
+    "potions": ("EMC", "List potion quick slots and charges. Use the slot number (1-4) with drink; these are not inventory ids.", {}, "g"),
     # combat
     "combat": ("CT", "Your HP, stamina, weapon and every enemy with ids.", {}, ""),
     "threat": ("T", "Answer the held-time prompt: 1 fight, 2 run away, 3 ignore them.", {}, ""),
     "attack": ("CT", "Attack enemy id until it dies (heavy for heavy attacks).", {}, ""),
+    "stance": ("ECT", "How Geralt fights from now on: aggressive (presses the attack), defensive (light attacks, steps aside when an attack comes) or signs (keeps distance, casts the equipped sign whenever stamina allows). Optional sign: aggressive/defensive also cast that sign whenever stamina allows (without one you get a 'stamina full' note and cast yourself). You still pick targets and potions.", {"style": STANCES, "sign": SIGNS}, "g"),
     "auto_next": ("C", "After a kill, attack the next enemy automatically (true/false).", {}, ""),
     "dodge": ("CT", "Quick dodge left, right, forward or back.", {"dir": DIRS}, ""),
     "roll": ("CT", "Roll (Ciri: dash) left, right, forward or back.", {"dir": DIRS}, ""),
@@ -251,9 +268,10 @@ ACTIONS = {
     "sign": ("ECT", "Cast a sign at the nearest enemy: igni (fire), aard (push), quen (shield), yrden (trap), axii (stun).", {"sign": SIGNS}, "g"),
     "sign_at": ("CT", "Cast sign at enemy id.", {"sign": SIGNS}, "g"),
     "shoot": ("CT", "Shoot enemy id with the crossbow (knocks flying enemies down).", {}, "g"),
+    "bomb": ("CT", "Throw a bomb at enemy id. Optional bomb: which one by name, e.g. samum or dancing_star (default: whatever bomb is ready).", {}, "g"),
     "retreat": ("CT", "Run away from the enemies.", {}, ""),
     "draw": ("ECT", "Draw a sword: steel (people), silver (monsters), or leave empty for the right one.", {"kind": ["steel", "silver", "auto"]}, ""),
-    "drink": ("CT", "Drink the potion in quick slot n (1-4).", {}, "g"),
+    "drink": ("ECT", "Drink a potion using its quick-slot number n (1-4) from potions. Never pass an inventory id.", {}, "g"),
     "blink": ("CT", "Ciri: teleport to strike enemy id and every enemy near it (-1 = nearest).", {}, "c"),
     "charge": ("CT", "Ciri: charged lunge at enemy id (-1 = nearest).", {}, "c"),
     # dialogue
@@ -274,11 +292,15 @@ ACTIONS = {
     "unstash": ("ST", "Take item id out of the stash (qty optional).", {}, "g"),
     "close_menu": ("SSTKMB", "Close the open menu or letter.", {}, ""),
     # gwent
-    "gwent_board": ("G", "The Gwent board, your hand and a hint.", {}, ""),
+    "gwent_board": ("G", "The Gwent board and your hand.", {}, ""),
+    "gwent_hint": ("G", "A tip for your next Gwent move, if you want one.", {}, ""),
     "gwent_play": ("G", "Play hand card h (row close, ranged or siege for agile cards).", {"row": ROWS}, ""),
     "gwent_decoy": ("G", "Play decoy h to take back board card b.", {}, ""),
     "gwent_pass": ("G", "Pass the round.", {}, ""),
+    "gwent_ability": ("G", "Use your leader's once-a-match ability.", {}, ""),
     "gwent_keep": ("G", "Keep your starting hand.", {}, ""),
+    "gwent_pick": ("G", "In a pick-a-card window: choose card c. In the opening redraw, c is the hand number h and that card goes back for a new one (2 redraws at most); after a medic, it's the card to revive.", {}, ""),
+    "gwent_choices": ("G", "List the cards in the open pick-a-card window (redraw, medic revive, leader).", {}, ""),
     "gwent_rules": ("GK", "Gwent rules: abilities, factions or decks.", {"topic": ["abilities", "factions", "decks"]}, ""),
     "gwent_decks": ("K", "Your Gwent decks.", {}, ""),
     "gwent_deck": ("K", "One faction's deck in detail.", {"faction": FACTIONS}, ""),
@@ -432,11 +454,18 @@ class Bridge:
         self.state = {}
         self.registered = set()
         self.force_names = set()        # the action force waiting for an answer
+        self.force_priority = 0
+        self.low_hp_stage = ""
+        self.low_hp_diagnostic_stage = ""
+        self.swarm_stage = ""
+        self.last_hp, self.hp_drop_at = None, 0.0     # for "is something still hurting him"
         self.last_action = time.time()
         self.prev = {}
         self.part_seq, self.part = 0, ""    # a long notification arriving in chunks
         self.turn = asyncio.Lock()          # a command and the polls that collect its output
         self.reloaded = 0.0
+        self.menu_tick_error_at = 0.0
+        self.neuro_generation = 0
 
     # -- game side
     def notes(self, reply):
@@ -452,12 +481,12 @@ class Bridge:
                 seq, off, total = int(parts[3]), int(parts[4]), int(parts[5])
                 if seq <= self.last_seq:
                     continue
-                if seq != self.part_seq or off != len(self.part):
+                if seq != self.part_seq or off != blen(self.part):
                     if off != 0:
                         continue        # a chunk of something we don't have the start of
                     self.part_seq, self.part = seq, ""
                 self.part += parts[6]
-                if len(self.part) >= total:
+                if blen(self.part) >= total:
                     new.append(clean(self.part))
                     self.last_seq, self.part_seq, self.part = seq, 0, ""
             elif len(parts) >= 4 and parts[2] == "state":
@@ -469,7 +498,7 @@ class Bridge:
         """Poll until the outbox is empty. Returns (notifications, state); state None if no answer."""
         got, st = [], None
         for _ in range(20):
-            reply = await self.game.exec("neuro_poll(%d, %d)" % (self.last_seq, len(self.part)))
+            reply = await self.game.exec("neuro_poll(%d, %d)" % (self.last_seq, blen(self.part)))
             if reply is None:
                 break
             if reply.startswith(EXEC_FAIL):
@@ -511,9 +540,109 @@ class Bridge:
         self.registered = want
         if self.force_names and not (self.force_names & want):
             self.force_names = set()    # the moment passed (dialogue over, fight ended)
+            self.force_priority = 0
         prev, self.prev, self.state = self.prev, st, st
         text = "\n".join(new)
-        if st.get("threat") == "true" and prev.get("threat") != "true":
+        emergency_forced = False
+        hp = None
+        try:
+            if st.get("hp") is not None:
+                hp = float(st["hp"])
+                if hp < 0.0 or hp > 1.0:
+                    raise ValueError("outside 0..1")
+        except (TypeError, ValueError):
+            log("invalid vitality in probe state:", st.get("hp"))
+        if hp is not None:
+            if self.last_hp is not None and hp < self.last_hp - 0.005:
+                self.hp_drop_at = time.time()
+            self.last_hp = hp
+        # force healing only while something still hurts him; low HP after a won fight is her call
+        hurting = (st.get("combat") == "true" or st.get("swarm") == "true"
+                   or time.time() - self.hp_drop_at < 8.0)
+        if hp is not None and st.get("alive") == "true" and hp < 0.35 and hurting:
+            sit = situation(st)
+            stage = ("loot" if sit == "L" else
+                     "tutorial" if sit == "U" else
+                     "menu" if sit in ("M", "S", "ST", "B") else "heal")
+            stage += "-critical" if hp < 0.15 else "-low"
+            if stage != self.low_hp_stage:
+                priority = "critical"
+                if sit == "L":
+                    query = "Geralt has critical damage while looting. Close the loot window immediately; do not keep looting."
+                    actions = ["close_loot"]
+                elif sit == "U":
+                    query = "Geralt has critical damage while a tutorial is blocking actions. Dismiss it immediately."
+                    actions = ["tutorial_continue"]
+                elif sit in ("M", "S", "ST", "B"):
+                    query = "Geralt has critical damage while a menu is open. Close it immediately so he can heal."
+                    actions = ["close_menu"]
+                elif st.get("player") == "ciri":
+                    query = "Ciri has critical damage. In combat, roll back or retreat; otherwise stop moving."
+                    actions = ["roll", "retreat", "stop"]
+                else:
+                    slot = st.get("heal", "0")
+                    if slot not in ("1", "2", "3", "4"):
+                        match = re.search(r"(?:neuro_)?drink\(([1-4])\)\s+heals", text, re.I)
+                        slot = match.group(1) if match else "0"
+                    if slot in ("1", "2", "3", "4"):
+                        query = ("Geralt is at %d%% vitality. Drink the healing potion in quick slot %s now "
+                                 "by calling drink with n=%s. This is a quick-slot number, not an inventory id. "
+                                 "Do not use eat, change gear, or loot." % (round(hp * 100), slot, slot))
+                        actions = ["drink"]
+                    else:
+                        query = ("Geralt is at %d%% vitality with no ready healing potion. Stop and use food "
+                                 "only with its inventory id; do not mistake a potion slot for an inventory id."
+                                 % round(hp * 100))
+                        actions = ["eat", "stop"]
+                emergency_forced = await self.force(
+                    "Emergency vitality recovery: Geralt at %d%% HP." % round(hp * 100),
+                    query, actions, priority, text)
+                if emergency_forced:
+                    self.low_hp_stage = stage
+                    self.low_hp_diagnostic_stage = ""
+                elif stage != self.low_hp_diagnostic_stage:
+                    available = sorted(set(actions) & self.registered)
+                    log("low HP force not sent", round(hp * 100), "%", "situation", sit,
+                        "available", available, "pending priority", self.force_priority)
+                    self.low_hp_diagnostic_stage = stage
+        elif hp is not None and hp >= 0.45:
+            self.low_hp_stage = ""
+            self.low_hp_diagnostic_stage = ""
+        if st.get("swarm") != "true":
+            self.swarm_stage = ""
+
+        if emergency_forced:
+            pass
+        elif st.get("swarm") == "true":
+            sit = situation(st)
+            if sit == "L":
+                stage = "loot"
+                query = "Bee-swarm damage is active. Close the loot window now, then escape the hive."
+                actions = ["close_loot"]
+            elif sit == "U":
+                stage = "tutorial"
+                query = "Bee-swarm damage is active. Close the tutorial now, then escape the hive."
+                actions = ["tutorial_continue"]
+            elif sit in ("M", "S", "ST", "B"):
+                stage = "menu"
+                query = "Bee-swarm damage is active. Close the menu now, then escape the hive."
+                actions = ["close_menu"]
+            elif sit in ("D", "", "X"):
+                stage = "waiting"
+                actions = []
+                query = ""
+            else:
+                stage = "escape"
+                query = ("Bee-swarm damage is active. Use escape_hazard now to route away from the hive. "
+                         "Do not cast signs or continue looting.")
+                actions = ["escape_hazard"]
+            if stage != self.swarm_stage and actions:
+                if await self.force("Environmental hazard: bee swarm is damaging Geralt.",
+                                    query, actions, "critical", text):
+                    self.swarm_stage = stage
+            elif stage == "waiting":
+                self.swarm_stage = stage
+        elif st.get("threat") == "true" and prev.get("threat") != "true":
             await self.force("Enemies attack and time is held for you.",
                              "Fight (threat 1), run (threat 2), ignore them (threat 3), or act directly.",
                              ["threat", "attack", "retreat", "sign", "combat"], "high", text)
@@ -534,6 +663,8 @@ class Bridge:
             await press_key(INTERACT_SCAN)
         elif st.get("press") == "dismount":
             await press_key(INTERACT_SCAN, 0.4)     # E too, held: input.settings binds it with State=Duration
+        elif st.get("press") == "enter":
+            await press_key(0x1C, 0.1)              # Enter: confirms a Gwent card window the mod selected in
 
     async def game_loop(self):
         while True:
@@ -543,15 +674,43 @@ class Bridge:
                     log("connected to the game on port", W3_PORT)
                     # start from now: the probe's backlog is old news to Neuro
                     self.last_seq, self.part_seq, self.part = 0, 0, ""
+                    self.state = {}
+                    self.low_hp_stage = ""
+                    self.low_hp_diagnostic_stage = ""
+                    self.swarm_stage = ""
+                    self.last_hp, self.hp_drop_at = None, 0.0
                     _, st, _ = self.notes(await self.game.exec("neuro_poll(0, 0)"))
                     if st and st.get("seq", "").isdigit():
                         self.last_seq, self.part_seq, self.part = int(st["seq"]), 0, ""
-                except Exception:
+                    await self.game.exec("neuro_quests()")
+                except Exception as e:
+                    log("game connection:", e)
                     await self.unregister_all("The game isn't running or its debug port is closed.")
                     await asyncio.sleep(3)
                     continue
             await self.poll()
             await asyncio.sleep(POLL_SECS)
+
+    async def menu_tick_loop(self):
+        while True:
+            await asyncio.sleep(0.25)
+            st = self.state
+            menu_open = (st.get("menu", "none") != "none" or
+                         any(st.get(k) == "true" for k in ("choices", "loot", "shop", "stash",
+                                                            "gwent", "deck", "book", "tutorial")))
+            if not self.game.up or not menu_open:
+                continue
+            try:
+                async with self.turn:
+                    reply = await self.game.exec("neuro_menu_tick()", timeout=2.0)
+                if reply is None or reply.startswith(EXEC_FAIL):
+                    if time.time() - self.menu_tick_error_at > 10:
+                        log("menu tick failed:", "no reply" if reply is None else reply[:120])
+                        self.menu_tick_error_at = time.time()
+            except Exception as e:
+                if time.time() - self.menu_tick_error_at > 10:
+                    log("menu tick failed:", e)
+                    self.menu_tick_error_at = time.time()
 
     # -- Neuro side
     async def send(self, cmd, data=None):
@@ -571,13 +730,16 @@ class Bridge:
 
     async def force(self, state, query, names, priority, ctx):
         names = [n for n in names if n in self.registered]
-        if not names or self.force_names:
-            return
+        rank = {"low": 0, "medium": 1, "high": 2, "critical": 3}.get(priority, 1)
+        if not self.ws or not names or (self.force_names and self.force_priority >= rank):
+            return False
         self.force_names = set(names)
+        self.force_priority = rank
         log("force", names, priority)
         data = {"query": query, "action_names": names, "priority": priority, "ephemeral_context": False}
         data["state"] = (state + "\n" + ctx).strip()
         await self.send("actions/force", data)
+        return True
 
     async def unregister_all(self, why):
         if self.registered:
@@ -586,11 +748,14 @@ class Bridge:
             self.registered = set()
             self.prev = {}
 
-    async def on_action(self, d):
+    async def on_action(self, d, generation=None):
+        if generation is not None and generation != self.neuro_generation:
+            return
         aid, name = d.get("id", ""), d.get("name", "")
         self.last_action = time.time()
         if name in self.force_names:
             self.force_names = set()
+            self.force_priority = 0
         if name not in self.registered:
             return await self.result(aid, False, "%s isn't possible right now" % name)
         try:
@@ -602,8 +767,12 @@ class Bridge:
             return await self.result(aid, False, "%s: %s" % (name, e))
         log("action", name, "->", cmd)
         async with self.turn:
+            if generation is not None and generation != self.neuro_generation:
+                return
             reply = await self.game.exec(cmd)
             new, st = ([], None) if reply is None or reply.startswith(EXEC_FAIL) else await self.drain()
+        if generation is not None and generation != self.neuro_generation:
+            return
         if reply is None:
             return await self.result(aid, True, "The game didn't answer (loading?). Try again in a moment.")
         if reply.startswith(EXEC_FAIL):
@@ -611,7 +780,7 @@ class Bridge:
         # success means "the game ran it"; refusals come back as text, so a force isn't retried in a loop
         await self.result(aid, True, "\n".join(new) or "Done.")
         if st:
-            await self.on_state(st, [])
+            await self.on_state(st, new)
 
     async def result(self, aid, ok, message):
         log("result", "ok" if ok else "FAIL", message[:160].replace("\n", " / "))
@@ -619,17 +788,42 @@ class Bridge:
 
     async def neuro_loop(self):
         import websockets
+        retry = 1.0
+
+        def action_done(task):
+            if task.cancelled():
+                return
+            error = task.exception()
+            if error:
+                log("action task failed:", error)
+
         while True:
+            action_tasks = set()
+
+            def task_finished(task):
+                action_tasks.discard(task)
+                action_done(task)
+
             try:
                 async with websockets.connect(WS_URL) as ws:
                     self.ws = ws
+                    self.neuro_generation += 1
+                    generation = self.neuro_generation
+                    retry = 1.0
                     log("connected to Neuro at", WS_URL)
                     await self.send("startup")
                     self.registered, self.prev, self.force_names = set(), {}, set()
+                    self.force_priority = 0
+                    self.low_hp_stage = ""
+                    self.low_hp_diagnostic_stage = ""
+                    self.swarm_stage = ""
+                    self.last_hp, self.hp_drop_at = None, 0.0
                     await self.context("Neuro plays The Witcher 3 as Geralt of Rivia. Notifications describe what "
                                        "happens; actions do things. Numbers in lists are ids for actions. It's an "
                                        "open world: side quests, monster contracts, treasure, horse rides and Gwent "
-                                       "are as much the game as the main story, so do what looks fun.", True)
+                                       "are as much the game as the main story, so do what looks fun. Use the "
+                                       "tracked quest as the navigation goal; a letter or dialogue may be background "
+                                       "story, not the current objective.", True)
                     async for raw in ws:
                         try:
                             msg = json.loads(raw)
@@ -637,7 +831,9 @@ class Bridge:
                             continue
                         c = msg.get("command")
                         if c == "action":
-                            asyncio.create_task(self.on_action(msg.get("data") or {}))
+                            task = asyncio.create_task(self.on_action(msg.get("data") or {}, generation))
+                            action_tasks.add(task)
+                            task.add_done_callback(task_finished)
                         elif c == "actions/reregister_all":
                             names, self.registered = self.registered, set()
                             if names:
@@ -645,11 +841,16 @@ class Bridge:
                                 self.registered = names
             except Exception as e:
                 log("Neuro connection:", e)
+            finally:
+                self.neuro_generation += 1
+                if action_tasks:
+                    await asyncio.gather(*action_tasks, return_exceptions=True)
             self.ws = None
-            await asyncio.sleep(3)
+            await asyncio.sleep(retry)
+            retry = min(retry * 2.0, 30.0)
 
     async def run(self):
-        await asyncio.gather(self.game_loop(), self.neuro_loop())
+        await asyncio.gather(self.game_loop(), self.neuro_loop(), self.menu_tick_loop())
 
 
 # ------------------------------------------------------------------ self-test
@@ -674,9 +875,10 @@ def selftest():
         except ValueError:
             pass
     b = Bridge(cat)
-    new, st, more = b.notes("x\nNEURO|1.1|state|seq=5,player=ciri,alive=true,combat=true,threat=false,scene=false,"
+    new, st, more = b.notes("x\nNEURO|1.1|state|seq=5,player=ciri,alive=true,hp=0.25,combat=true,threat=false,scene=false,"
                             "choices=false,menu=none,out=2\nNEURO|1.0|out|5|0|26|Hi<br>neuro_drink(2) heals")
-    assert new == ["Hi\ndrink(2) heals"] and b.last_seq == 5 and st["player"] == "ciri" and more
+    assert new == ["Hi\ndrink(2) heals"] and b.last_seq == 5 and st["player"] == "ciri"
+    assert st["hp"] == "0.25" and more
     assert b.notes("NEURO|1.2|out|5|0|2|Hi")[0] == []           # already delivered
     # a long one in two chunks, then a chunk without its start (ignored)
     assert b.notes("NEURO|1|out|6|0|10|abcde")[0] == [] and b.part == "abcde"
@@ -684,9 +886,80 @@ def selftest():
     w = wanted(cat, st)
     assert "blink" in w and "drink" not in w and "attack" in w and "walk_to" not in w
     w = wanted(cat, dict(st, player="geralt", combat="false"))
-    assert "walk_to" in w and "skills" in w and "blink" not in w
+    assert "walk_to" in w and "skills" in w and "drink" in w and "stop" in w and "escape_hazard" in w and "blink" not in w
+    w = wanted(cat, dict(st, player="geralt", combat="false", loot="true"))
+    assert "close_loot" in w and "stop" in w and "drink" not in w
     assert wanted(cat, dict(st, scene="true")) == set()
     assert wanted(cat, dict(st, choices="true", scene="true")) == {"choose", "choices", "haggle", "haggle_safe", "more"}
+
+    class CaptureWS:
+        def __init__(self):
+            self.messages = []
+
+        async def send(self, message):
+            self.messages.append(json.loads(message))
+
+    async def emergency_tests():
+        b = Bridge(cat)
+        b.ws = CaptureWS()
+        state = {"player": "geralt", "alive": "true", "combat": "false", "threat": "false",
+                 "scene": "false", "choices": "false", "loot": "false", "menu": "none",
+                 "hp": "0.25", "heal": "3"}
+        b.registered = wanted(cat, state)
+        safe = Bridge(cat)
+        safe.ws = CaptureWS()
+        safe.registered = b.registered
+        await safe.on_state(dict(state), [])     # 25% after the fight, nothing hurting: no force
+        assert not safe.ws.messages, safe.ws.messages
+        b.last_hp = 0.5                          # it just dropped: force
+        await b.on_state(state, [])
+        forced = b.ws.messages[-1]
+        assert forced["command"] == "actions/force"
+        assert forced["data"]["action_names"] == ["drink"]
+        assert "n=3" in forced["data"]["query"]
+        assert forced["data"]["priority"] == "critical"
+
+        b3 = Bridge(cat)
+        b3.ws = CaptureWS()
+        hazard_state = dict(state, hp="0.8", swarm="true")
+        b3.registered = wanted(cat, hazard_state)
+        await b3.on_state(hazard_state, [])
+        forced = b3.ws.messages[-1]
+        assert forced["data"]["action_names"] == ["escape_hazard"]
+        assert forced["data"]["priority"] == "critical"
+
+        b4 = Bridge(cat)
+        b4.ws = CaptureWS()
+        loot_hazard = dict(state, hp="0.8", swarm="true", loot="true")
+        b4.registered = wanted(cat, loot_hazard)
+        await b4.on_state(loot_hazard, [])
+        assert b4.ws.messages[-1]["data"]["action_names"] == ["close_loot"]
+        loot_hazard["loot"] = "false"
+        await b4.on_state(loot_hazard, [])
+        assert b4.ws.messages[-1]["data"]["action_names"] == ["escape_hazard"]
+
+        b2 = Bridge(cat)
+        b2.ws = CaptureWS()
+        state_without_slot = dict(state, hp="0.25")
+        state_without_slot.pop("heal")
+        b2.registered = wanted(cat, state_without_slot)
+        b2.last_hp = 0.5
+        await b2.on_state(state_without_slot, ["LOW HP: drink(3) heals"])
+        forced = b2.ws.messages[-1]
+        assert forced["data"]["action_names"] == ["drink"]
+        assert "n=3" in forced["data"]["query"]
+
+        state["loot"] = "true"
+        state["hp"] = "0.1"
+        b.registered = wanted(cat, state)
+        b.force_names = set()
+        b.force_priority = 0
+        await b.on_state(state, [])
+        forced = b.ws.messages[-1]
+        assert forced["data"]["action_names"] == ["close_loot"]
+        assert forced["data"]["priority"] == "critical"
+
+    asyncio.run(emergency_tests())
     print("selftest ok:", len(cat), "actions")
 
 

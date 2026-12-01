@@ -1,8 +1,8 @@
 // =============================================================================
 // Neuro Probe - first feasibility test for a Neuro-sama Witcher 3 integration.
-// Target: The Witcher 3 Remastered 5.02 (should also work on 4.04a+, which
-// added script annotations). Uses only new files + @wrapMethod/@addMethod,
-// so no vanilla script is edited and no Script Merger is needed.
+// Tested target: The Witcher 3 Remastered 5.02 DX12 with TW3SE 1.4.4.
+// Uses only new files + @wrapMethod/@addMethod, so no vanilla script is edited
+// and no Script Merger is needed. TW3SE is required for TW3SE_Lua and AI routing.
 //
 // Every result is written to scriptslog.txt as one line:
 //   NEURO|<engine seconds>|<event>|key=value;key=value
@@ -28,6 +28,20 @@ function NPBool( b : bool ) : string
 function NPF( f : float ) : string
 {
 	return FloatToStringPrec( f, 3 );
+}
+
+// TW3SE's world.walk checks floors, slopes, steps, water and clearance along a short direct leg.
+// If the query is unavailable or rejects the leg, the regular route planners remain the fallback.
+function NPTW3SEDirectWalkable( startPos : Vector, endPos : Vector ) : bool
+{
+	var reply : string;
+
+	reply = TW3SE_Lua( "local a = {X = " + FloatToStringPrec( startPos.X, 2 ) + ", Y = " + FloatToStringPrec( startPos.Y, 2 ) + ", Z = " + FloatToStringPrec( startPos.Z, 2 ) + ", W = 1}; "
+		+ "local b = {X = " + FloatToStringPrec( endPos.X, 2 ) + ", Y = " + FloatToStringPrec( endPos.Y, 2 ) + ", Z = " + FloatToStringPrec( endPos.Z, 2 ) + ", W = 1}; "
+		+ "local ok, w = pcall(function() return w3.world.walk(a, b) end); "
+		+ "if not ok or not w then return 'unknown' end; "
+		+ "return (w.ok and w.reached) and 'yes' or 'no'" );
+	return reply == "yes";
 }
 
 // Strip characters that would break the one-line log format.
@@ -76,6 +90,9 @@ statemachine class CNeuroProbe
 	public var stuckSpots : array< Vector >;	// spots Geralt couldn't get through; plans avoid them for 10 min
 	public var stuckTimes : array< float >;
 	public var walkEntity : CEntity;	// set: the goal moves with this entity (NPCs walk around)
+	public var lockedDoorPos : Vector;		// the locked door FindDoorToward saw last
+	public var navAvoid : bool;			// Follow blends the engine's navmesh avoidance (neuro_nav_avoid)
+	default navAvoid = true;
 	public var routeSource : string;	// the route being walked: native (minimap), guide, planner, direct
 	public var failReason : string;		// why the last walk failed: blocked, locked_door, no_route, timed_out, interrupted, interrupted_combat
 	// a walk a fight interrupted, for neuro_resume_walk
@@ -99,6 +116,11 @@ statemachine class CNeuroProbe
 	public var fightTarget : CActor;		// enemy the Fight state attacks (or the walk ends at)
 	public var fightHeavy : bool;
 	public var fightPauseUntil : float;	// signs/potions: the Fight loop holds its swings until then
+	public var fightStance : int;		// neuro_stance: 0 aggressive (light/heavy as asked), 1 defensive, 2 signs
+	public var stanceSign : bool;		// Neuro picked a sign with her stance: aggressive/defensive cast it too
+	public var lastStaminaCue : float;
+	public var lastWindNpc : CActor;	// the last enemy that started an attack on Geralt (any camera angle)
+	public var lastWindAt : float;
 	// While set, CR4Player.ProcessCombatActionHeading (wrapped) returns overrideHeading, so
 	// attacks, signs and dodges go where Neuro said instead of where the camera looks.
 	public var headingOverride : bool;
@@ -138,11 +160,15 @@ statemachine class CNeuroProbe
 	public var pageAt : int;
 	public var lastHitBy : string;			// 'Geralt hit by' throttle
 	public var lastHitTime : float;
+	public var passiveKind : string;		// the damage-over-time warning last given ("" = none going on)
+	public var passiveWarnAt : float;
 	public var lastLowHp : float;			// low-HP advice at most every 10 s
 	public var lastPointsNudge : float;		// unspent skill points reminder every 10 min
 	public var notifySeq : int;				// numbers every notification for the bridge
 	public var outSeq : array< int >;		// notifications the bridge hasn't confirmed yet
 	public var outText : array< string >;
+	public var outKind : array< name >;
+	public var pollPartSeq : int;			// the notification the last poll sent only part of		// per queued notification: '' or a kind a newer one replaces
 	public var wasCiri : bool;
 	public var climbOK : bool;				// a walk is pushing at a ledge on purpose: the game may climb it
 	public var horseGallop : bool;			// riding: full speed instead of a gallop
@@ -212,6 +238,9 @@ statemachine class CNeuroProbe
 	{
 		known.Clear();
 		fightTarget = NULL;
+		sweepOn = false;
+		sweepDone.Clear();
+		closeCallSaid = false;
 		windupNpc = NULL;
 		headingOverride = false;
 		wasInCombat = false;
@@ -296,11 +325,16 @@ statemachine class CNeuroProbe
 
 	// Real seconds from the wall clock: keeps running while a menu pauses the game and isn't
 	// slowed by slow-mo, unlike engine time. Whole seconds only, fine for watchdogs and caps.
+	private var wallBase : int;
+
 	public function WallNow() : float
 	{
-		// shortcut: a float only counts in 128 s steps at ~1.8 billion, so count from Nov 2026;
-		// precision stays under 2 s for about a year, then move the base forward
-		return (float)( theGame.GetUnixTimestamp() - 1795000000 );
+		// a float only counts in 128 s steps at ~1.8 billion, so count (in ints) from when the probe
+		// started; it starts at 1 000 000 s so "never happened" fields at 0 still read as long ago,
+		// and stays exact to the second for ~180 days of uptime, whatever the date
+		if( wallBase == 0 )
+			wallBase = theGame.GetUnixTimestamp() - 1000000;
+		return (float)( theGame.GetUnixTimestamp() - wallBase );
 	}
 
 	public function Now() : float
@@ -315,20 +349,49 @@ statemachine class CNeuroProbe
 
 	public var recent : array< string >;	// last notifications, read back with neuro_last()
 
-	// verbatim: game text (subtitles, choices, books) that must not be reworded as Ciri.
-	public function Notify( text : string, optional verbatim : bool )
+	// outKind runs alongside outSeq; after a script reload it may start out of step
+	function SyncKinds()
 	{
+		if( outKind.Size() == outSeq.Size() )
+			return;
+		outKind.Clear();
+		while( outKind.Size() < outSeq.Size() )
+			outKind.PushBack( '' );
+	}
+
+	// verbatim: game text (subtitles, choices, books) that must not be reworded as Ciri.
+	// kind: a notification a newer one of the same kind makes stale (a wind-up, the scouting list):
+	// the older one still waiting for the bridge is dropped, so Neuro reads now, not a backlog.
+	public function Notify( text : string, optional verbatim : bool, optional kind : name )
+	{
+		var i : int;
+
 		if( !verbatim && IsCiri() )
 			text = StrReplaceAll( text, "Geralt", "Ciri" );
 		theGame.GetGuiManager().ShowNotification( "[NeuroProbe] " + text, 8000 );	// long enough to read off a screenshot
-		notifySeq += 1;
+		SyncKinds();
+		if( kind != '' )
+		{
+			for( i = outKind.Size() - 1; i >= 0; i -= 1 )
+			{
+				if( outKind[i] == kind )
+				{
+					outSeq.Erase( i );
+					outText.Erase( i );
+					outKind.Erase( i );
+				}
+			}
+		}
+		notifySeq += 1;		// always a fresh number: the bridge skips numbers it has seen and allows gaps
 		NPLog( "notify", IntToString( notifySeq ) + "|" + NPClean( text ) );
 		outSeq.PushBack( notifySeq );
 		outText.PushBack( NPClean( text ) );
+		outKind.PushBack( kind );
 		if( outSeq.Size() > 200 )
 		{
 			outSeq.Erase( 0 );
 			outText.Erase( 0 );
+			outKind.Erase( 0 );
 		}
 		recent.PushBack( NPClean( text ) );
 		lastActivity = WallNow();
@@ -392,6 +455,20 @@ statemachine class CNeuroProbe
 
 	public var known : array< CGameplayEntity >;	// actors and containers share one ID space
 	public var lootTarget : W3Container;	// set while walking over to loot
+	// loot sweep: every container free to take within sweepRadius of where it started
+	public var sweepOn : bool;
+	public var sweepDispatch : bool;		// the sweep's own Loot() call: its StopAll doesn't end the sweep
+	public var sweepOrigin : Vector;
+	public var sweepRadius : float;
+	public var sweepAt : float;
+	public var sweepDone : array< CGameplayEntity >;
+	public var sweepBoxes : int;
+	public var sweepBodies : int;
+	public var sweepHerbs : int;
+	public var sweepCrowns : int;
+	public var sweepBulk : int;
+	public var sweepNotable : string;
+	public var closeCallSaid : bool;		// "close call" said once per fight
 	public var gwentCards : array< name >;	// Gwent card IDs (g0, g1...) for neuro_gwent_*
 	public var gwentHand, gwentMine : array< int >;	// match IDs: h = hand, b = Geralt's board (Flash instanceIds)
 	public var gwentPendHolder, gwentPendText : string;	// a card picked up, waiting to be put down
@@ -763,6 +840,161 @@ statemachine class CNeuroProbe
 		}
 	}
 
+	// neuro_loot_sweep: every container free to take within r m of here (12 by default, 15 at most),
+	// nearest first, through the same loot window as loot(id). Locked, underwater and [Steal]
+	// containers are skipped: stealing stays her call. CombatTick moves on to the next one.
+	public function StartSweep( r : float )
+	{
+		if( thePlayer.IsInCombat() )
+		{
+			Notify( "Loot sweep: not while a fight is on. Deal with the enemies first" );
+			return;
+		}
+		StopAll( false );
+		sweepRadius = r;
+		if( sweepRadius <= 0 )
+			sweepRadius = 12.0;
+		if( sweepRadius > 15.0 )
+			sweepRadius = 15.0;
+		sweepOrigin = thePlayer.GetWorldPosition();
+		sweepDone.Clear();
+		sweepBoxes = 0;
+		sweepBodies = 0;
+		sweepHerbs = 0;
+		sweepCrowns = 0;
+		sweepBulk = 0;
+		sweepNotable = "";
+		sweepOn = true;
+		if( !IsCiri() )
+			RebuildBest();		// Geralt's gear for the comparisons (Ciri has none of his)
+		SweepNext();
+	}
+
+	public function SweepNext()
+	{
+		var ents : array< CGameplayEntity >;
+		var items : array< SItemUniqueId >;
+		var c, best : W3Container;
+		var w : W3PlayerWitcher;
+		var i : int;
+		var d, bestD : float;
+		var horse : bool;
+
+		w = GetWitcherPlayer();
+		if( w && w.GetEncumbrance() > w.GetMaxRunEncumbrance( horse ) )
+		{
+			EndSweep( "Geralt is overloaded" );
+			return;
+		}
+		// measured from where the sweep started, so it can't creep across a village
+		FindGameplayEntitiesInRange( ents, thePlayer, sweepRadius + VecDistance( thePlayer.GetWorldPosition(), sweepOrigin ), 80, '', 0, NULL, 'W3Container' );
+		bestD = 100000.0;
+		for( i = 0; i < ents.Size(); i += 1 )
+		{
+			c = (W3Container)ents[i];
+			if( !c || sweepDone.Contains( ents[i] ) || c.disableLooting || c.IsEmpty() || c.IsLocked() || IsStealable( c ) )
+				continue;
+			if( VecDistance( sweepOrigin, c.GetWorldPosition() ) > sweepRadius || UnderwaterDepth( c.GetWorldPosition() ) > 0 )
+				continue;
+			items = VisibleItems( c );
+			if( items.Size() == 0 )
+				continue;
+			d = VecDistance( thePlayer.GetWorldPosition(), c.GetWorldPosition() );
+			if( d < bestD )
+			{
+				bestD = d;
+				best = c;
+			}
+		}
+		if( !best )
+		{
+			EndSweep( "" );
+			return;
+		}
+		sweepDone.PushBack( (CGameplayEntity)best );
+		sweepAt = Now();
+		sweepDispatch = true;
+		Loot( IdOf( best ) );
+		sweepDispatch = false;
+	}
+
+	// Before taking: what's in it, for the summary at the end.
+	public function SweepTally( c : W3Container )
+	{
+		var inv : CInventoryComponent;
+		var items : array< SItemUniqueId >;
+		var i, q : int;
+		var nm : string;
+
+		if( (W3ActorRemains)c )
+			sweepBodies += 1;
+		else if( (W3Herb)c )
+			sweepHerbs += 1;
+		else
+			sweepBoxes += 1;
+		inv = c.GetInventory();
+		items = VisibleItems( c );
+		for( i = 0; i < items.Size(); i += 1 )
+		{
+			q = inv.GetItemQuantity( items[i] );
+			if( inv.GetItemName( items[i] ) == 'Crowns' )
+			{
+				sweepCrowns += q;
+				continue;
+			}
+			nm = NPClean( GetLocStringByKeyExt( inv.GetItemLocalizedNameByUniqueID( items[i] ) ) );
+			if( GearKindIn( inv, items[i] ) != "" && !IsCiri() )
+				sweepNotable += ", " + nm + GearCompare( inv, items[i] );
+			else if( GearKindIn( inv, items[i] ) != "" )
+				sweepNotable += ", " + nm;
+			else if( inv.IsRecipeOrSchematic( items[i] ) || inv.IsItemReadable( items[i] ) || inv.IsItemQuest( items[i] ) )
+				sweepNotable += ", " + nm;
+			else
+				sweepBulk += q;
+		}
+	}
+
+	public function NumWord( n : int, one : string, many : string ) : string
+	{
+		if( n == 1 )
+			return "1 " + one;
+		return IntToString( n ) + " " + many;
+	}
+
+	// why "" = finished; otherwise what stopped it. One summary either way.
+	public function EndSweep( why : string )
+	{
+		var head, counts, loot : string;
+
+		if( !sweepOn )
+			return;
+		sweepOn = false;
+		sweepDone.Clear();
+		if( why == "" )
+			head = "Loot sweep done";
+		else
+			head = "Loot sweep stopped (" + why + ")";
+		if( sweepBodies > 0 )
+			counts += ", " + NumWord( sweepBodies, "body", "bodies" );
+		if( sweepBoxes > 0 )
+			counts += ", " + NumWord( sweepBoxes, "container", "containers" );
+		if( sweepHerbs > 0 )
+			counts += ", " + NumWord( sweepHerbs, "herb", "herbs" );
+		if( counts == "" )
+		{
+			Notify( head + ": nothing free to take within " + FloatToStringPrec( sweepRadius, 0 ) + " m (locked and [Steal] containers are left for you)" );
+			return;
+		}
+		loot = sweepNotable;
+		if( sweepCrowns > 0 )
+			loot += ", +" + IntToString( sweepCrowns ) + " crowns";
+		if( sweepBulk > 0 )
+			loot += ", +" + IntToString( sweepBulk ) + " other items";
+		if( loot == "" )
+			loot = ", nothing";
+		Notify( head + " (" + StrAfterFirst( counts, ", " ) + "): " + StrAfterFirst( loot, ", " ) + "." + BetterGearText() + WeightWarning() );
+	}
+
 	// neuro_dive / neuro_surface
 	public function StartDive( mode : int )
 	{
@@ -858,6 +1090,7 @@ statemachine class CNeuroProbe
 			if( d.IsLocked() )
 			{
 				foundLocked = true;
+				lockedDoorPos = p;
 				continue;
 			}
 			best = d;
@@ -1097,7 +1330,7 @@ statemachine class CNeuroProbe
 		if( n == 1 )	return "direct (shortest way, around obstacles, avoids water)";
 		if( n == 2 )	return "road (follows roads toward the target)";
 		if( n == 3 )	return "explore (straight across, swimming is fine)";
-		return "auto (roads for trips over 150 m, direct otherwise)";
+		return "auto (the game's own routes, in hops on long trips)";
 	}
 
 	public function StartPathWalk( goal : Vector, range : float, label : string )
@@ -1116,6 +1349,9 @@ statemachine class CNeuroProbe
 
 	public function StopAll( notify : bool )
 	{
+		// any other command ends a sweep (the sweep's own walks and loot windows don't)
+		if( sweepOn && !sweepDispatch )
+			EndSweep( "another command" );
 		talkTarget = NULL;
 		talkName = "";
 		stashTarget = NULL;
@@ -1150,10 +1386,13 @@ statemachine class CNeuroProbe
 	{
 		var witcher : W3PlayerWitcher;
 		var enemy	: CActor;
+		var refresh : string;
 
 		if( CiriCant( "Signs" ) )
 			return;
 		witcher = GetWitcherPlayer();
+		if( sign == ST_Quen && witcher.IsQuenActive( false ) )
+			refresh = " (Quen was still up: that refreshed it)";
 		enemy = target;
 		if( !enemy && fightTarget && fightTarget.IsAlive() )
 			enemy = fightTarget;
@@ -1182,9 +1421,9 @@ statemachine class CNeuroProbe
 		thePlayer.SetupCombatAction( EBAT_CastSign, BS_Pressed );
 		headingOverride = false;
 		if( enemy )
-			Notify( "Cast " + signName + " at " + Label( enemy ) );
+			Notify( "Cast " + signName + " at " + Label( enemy ) + refresh );
 		else
-			Notify( "Cast " + signName + " (no enemy nearby)" );
+			Notify( "Cast " + signName + " (no enemy nearby)" + refresh );
 		NPLog( "sign_cast", "sign=" + signName + ";equipped=" + IntToString( (int)witcher.GetEquippedSign() ) + ";stamina=" + NPF( thePlayer.GetStatPercents( BCS_Stamina ) ) );
 	}
 
@@ -1324,6 +1563,7 @@ statemachine class CNeuroProbe
 			line += ", HP " + Pct( actors[i].GetHealthPercents() ) + ", " + FloatToStringPrec( d, 0 ) + " m " + SideOf( actors[i] );
 			if( IsFlyingActor( actors[i] ) )
 				line += " [Flying]";
+			line += EffectsText( actors[i] );
 			if( EntryForName( NPClean( actors[i].GetDisplayName() ) ) )
 				line += " [Bestiary]";
 			if( actors[i] == windupNpc )
@@ -1334,6 +1574,48 @@ statemachine class CNeuroProbe
 			scores.PushBack( -d );
 		}
 		return SortedText( lines, scores, "No enemies nearby", "enemies" );
+	}
+
+	// " [Knocked down, Burning]": what's on an enemy that changes the next move. Fixed order,
+	// one label per group (a stagger and a long stagger are both just "Staggered").
+	public function EffectsText( a : CActor ) : string
+	{
+		var t : string;
+
+		if( a.HasBuff( EET_Frozen ) )
+			t += ", Frozen";
+		if( a.HasBuff( EET_Knockdown ) || a.HasBuff( EET_HeavyKnockdown ) )
+			t += ", Knocked down";
+		if( a.HasBuff( EET_Stagger ) || a.HasBuff( EET_LongStagger ) )
+			t += ", Staggered";
+		if( a.HasBuff( EET_Confusion ) || a.HasBuff( EET_AxiiGuardMe ) )
+			t += ", Axii'd";
+		if( a.HasBuff( EET_Burning ) )
+			t += ", Burning";
+		if( a.HasBuff( EET_Slowdown ) )
+			t += ", Slowed";
+		if( a.HasBuff( EET_Immobilized ) )
+			t += ", Immobilized";
+		if( a.HasBuff( EET_Blindness ) )
+			t += ", Blinded";
+		if( t == "" )
+			return "";
+		return " [" + StrAfterFirst( t, ", " ) + "]";
+	}
+
+	public function QuenText() : string
+	{
+		if( !IsCiri() && GetWitcherPlayer().IsQuenActive( false ) )
+			return ", Quen up";
+		return "";
+	}
+
+	// Added to "couldn't reach": what she can do about an enemy out of sword range.
+	public function UnreachHint( a : CActor ) : string
+	{
+		if( HasCrossbow() )
+			return ": shoot it with neuro_shoot(" + IntToString( IdOf( a ) ) + ")";
+		return ": try another target or neuro_retreat()";
 	}
 
 	public function PotionSlot( n : int ) : EEquipmentSlots
@@ -1407,6 +1689,14 @@ statemachine class CNeuroProbe
 	{
 		var text : string;
 		var n : int;
+		var hp : float;
+
+		hp = thePlayer.GetStatPercents( BCS_Vitality );
+		if( hp > 0 && hp < 0.15 && !closeCallSaid && thePlayer.IsAlive() )
+		{
+			closeCallSaid = true;
+			text += ". Close call: Geralt at " + Pct( hp ) + "!";
+		}
 
 		if( thePlayer.HasBuff( EET_Burning ) )
 			text += ". Burning: it keeps hurting for a few seconds";
@@ -1531,7 +1821,8 @@ statemachine class CNeuroProbe
 			+ ", crossbow " + NPBool( HasCrossbow() )
 			+ ", sign " + SignText( GetWitcherPlayer().GetEquippedSign() )
 			+ ", guard " + NPBool( thePlayer.IsGuarded() )
-			+ ".<br>" + PotionsText()
+			+ QuenText()
+			+ ".<br>" + PotionsText() + BombsText()
 			+ "<br>Enemies (neuro_attack(id)):<br>" + EnemiesText( 30.0 );
 	}
 
@@ -2017,6 +2308,16 @@ statemachine class CNeuroProbe
 	}
 
 	// Every 2 s while sneaking: who nearby faces Geralt (a rough view cone; no line-of-sight test).
+	// A wall, house or rock between two people (head-height ray, 1.6 m: passes over tables and low fences).
+	public function SightBlocked( a : Vector, b : Vector ) : bool
+	{
+		var hit, normal : Vector;
+
+		a.Z += 1.6;
+		b.Z += 1.6;
+		return theGame.GetWorld().StaticTrace( a, b, hit, normal );
+	}
+
 	public function SneakTick()
 	{
 		var actors : array< CActor >;
@@ -2036,6 +2337,9 @@ statemachine class CNeuroProbe
 				continue;
 			toMe = thePlayer.GetWorldPosition() - npc.GetWorldPosition();
 			if( AbsF( AngleDistance( VecHeading( toMe ), npc.GetHeading() ) ) > 50.0 )
+				continue;
+			// facing him but behind a wall or a house: can't see him
+			if( SightBlocked( npc.GetWorldPosition(), thePlayer.GetWorldPosition() ) )
 				continue;
 			if( text != "" )
 				text += ", ";
@@ -2320,16 +2624,20 @@ statemachine class CNeuroProbe
 			after = 0;		// the probe was reset (new session): its numbers start over
 			off = 0;
 		}
+		SyncKinds();
 		while( outSeq.Size() > 0 && outSeq[0] <= after )
 		{
 			outSeq.Erase( 0 );
 			outText.Erase( 0 );
+			outKind.Erase( 0 );
 		}
 		NPLog( "state", StateText() + ",out=" + IntToString( outSeq.Size() ) + ",press=" + pressKey );
 		pressKey = "";
 		for( i = 0; i < outSeq.Size() && used < 1300; i += 1 )
 		{
-			if( i > 0 || outSeq[i] != after + 1 )
+			// the bridge's offset belongs to the notification sent in part last time; numbers can have
+			// gaps (stale ones dropped), so match that one, not after + 1
+			if( i > 0 || outSeq[i] != pollPartSeq )
 				off = 0;
 			len = StrLen( outText[i] );
 			off = Min( off, len );
@@ -2337,7 +2645,10 @@ statemachine class CNeuroProbe
 			NPLog( "out", IntToString( outSeq[i] ) + "|" + IntToString( off ) + "|" + IntToString( len ) + "|" + StrMid( outText[i], off, n ) );
 			used += n + 40;		// the line's own prefix counts too
 			if( off + n < len )
+			{
+				pollPartSeq = outSeq[i];
 				break;
+			}
 		}
 	}
 
@@ -2346,6 +2657,7 @@ statemachine class CNeuroProbe
 		var root, cur : CR4MenuBase;
 		var s, menu : string;
 		var loot, shop, stash, gwent, deck, book : bool;
+		var heal : int;
 
 		root = (CR4MenuBase)theGame.GetGuiManager().GetRootMenu();
 		menu = "none";
@@ -2374,6 +2686,11 @@ statemachine class CNeuroProbe
 		else
 			s += ",player=geralt";
 		s += ",alive=" + NPBool( thePlayer.IsAlive() );
+		s += ",hp=" + FloatToStringPrec( thePlayer.GetStatPercents( BCS_Vitality ), 3 );
+		s += ",swarm=" + NPBool( thePlayer.HasBuff( EET_Swarm ) );
+		if( !IsCiri() )
+			heal = HealSlot();
+		s += ",heal=" + IntToString( heal );
 		s += ",combat=" + NPBool( thePlayer.IsInCombat() );
 		s += ",threat=" + NPBool( threatPending );
 		s += ",scene=" + NPBool( theGame.IsDialogOrCutscenePlaying() );
@@ -2387,6 +2704,8 @@ statemachine class CNeuroProbe
 		s += ",tutorial=" + NPBool( TutorialOpen() );
 		s += ",menu=" + menu;
 		s += ",task=" + NameToString( GetCurrentStateName() );
+		if( GetCurrentStateName() == 'NeuroProbe_Fight' )
+			s += ",stance=" + IntToString( fightStance );
 		if( GetCurrentStateName() == 'NeuroProbe_Walk' )
 			s += ",goal=" + FloatToStringPrec( VecDistance2D( thePlayer.GetWorldPosition(), walkTarget ), 0 ) + ",route=" + routeSource;
 		return s;
@@ -2403,6 +2722,8 @@ statemachine class CNeuroProbe
 		d = VecLength2D( toN );
 		if( d > 10.0 )
 			return;
+		lastWindNpc = npc;
+		lastWindAt = Now();
 		if( parryable && dodgeable )
 			advice = "guard to parry, or dodge";
 		else if( dodgeable )
@@ -2412,7 +2733,7 @@ statemachine class CNeuroProbe
 		else
 			advice = "unblockable: roll away";
 		if( WarnAllowed( npc ) )
-			Notify( Label( npc ) + " winds up an attack " + SideOf( npc ) + ", " + FloatToStringPrec( d, 1 ) + " m: " + advice );
+			Notify( Label( npc ) + " winds up an attack " + SideOf( npc ) + ", " + FloatToStringPrec( d, 1 ) + " m: " + advice, false, 'windup' );
 
 		// slow time only for what chat can see too
 		camDir = theCamera.GetCameraDirection();
@@ -2474,9 +2795,36 @@ statemachine class CNeuroProbe
 	}
 
 	// Every frame (locomotion hook): slow-mo safety cap, and combat start/end for Neuro.
+	// Damage over time that no enemy deals (a looted beehive's bees, fire, poison, bleeding): the hit
+	// messages name no attacker for these, and a session lost Geralt to bees that way.
+	public function PassiveHurt() : string
+	{
+		if( thePlayer.HasBuff( EET_Swarm ) )
+			return "Geralt is being stung by a bee swarm from a beehive: use neuro_escape_hazard immediately to run away";
+		if( thePlayer.HasBuff( EET_Burning ) )
+			return "Geralt is on fire: move away from the flames";
+		if( thePlayer.HasBuff( EET_Poison ) || thePlayer.HasBuff( EET_PoisonCritical ) )
+			return "Geralt is poisoned: Golden Oriole cures it";
+		if( thePlayer.HasBuff( EET_Bleeding ) )
+			return "Geralt is bleeding: back off and heal until it stops";
+		return "";
+	}
+
 	public function CombatTick()
 	{
 		var inCombat : bool;
+		var hurt : string;
+
+		// warn when it starts, then every 10 s while it lasts
+		hurt = PassiveHurt();
+		if( hurt == "" )
+			passiveKind = "";
+		else if( hurt != passiveKind || Now() - passiveWarnAt > 10.0 )
+		{
+			passiveKind = hurt;
+			passiveWarnAt = Now();
+			Notify( "WARNING: " + hurt + ". HP " + Pct( thePlayer.GetStatPercents( BCS_Vitality ) ), false, 'passive' );
+		}
 
 		// engine time is real time, so this caps slow-mo at 4 real seconds
 		if( windupNpc && ( WallNow() - windupSince > 4.0 || !windupNpc.IsAlive() ) )
@@ -2508,9 +2856,15 @@ statemachine class CNeuroProbe
 		}
 		if( GetCurrentStateName() == 'NeuroProbe_Walk' )
 			ScoutTick();
+		if( sweepOn && inCombat )
+			EndSweep( "a fight" );
+		else if( sweepOn && GetCurrentStateName() == 'NeuroProbe_Idle' && Now() - sweepAt > 0.8 && !GetLootPopup() )
+			SweepNext();
 		if( inCombat != wasInCombat )
 		{
 			wasInCombat = inCombat;
+			if( inCombat )
+				EndSweep( "a fight" );
 			// she already chose to fight, or this is the same fight flickering: no prompt
 			if( inCombat && ( GetCurrentStateName() == 'NeuroProbe_Fight' || fightTarget || Now() - lastCombatEnd < 15.0 || !ThreatPrompt() ) )
 				Notify( "Combat started. " + CombatStatus() );
@@ -2519,6 +2873,7 @@ statemachine class CNeuroProbe
 				EndWindup();
 				EndThreat();
 				lastCombatEnd = Now();
+				closeCallSaid = false;
 				Notify( "Combat over. Geralt HP " + Pct( thePlayer.GetStatPercents( BCS_Vitality ) ) + AfterFightHint() );
 			}
 		}
@@ -2579,6 +2934,141 @@ statemachine class CNeuroProbe
 			Notify( "Shooting " + Label( enemy ) + " out of the air" );
 		else
 			Notify( "Shooting " + Label( enemy ) );
+	}
+
+	// ----------------------------------------------------------- bombs
+
+	public function BombSlot( k : int ) : EEquipmentSlots
+	{
+		if( k == 2 )
+			return EES_Petard2;
+		return EES_Petard1;
+	}
+
+	// "samum" matches "Samum" and "dancing_star" matches "Dancing Star" (the bridge sends names
+	// lowercased with spaces as underscores)
+	public function BombMatches( item : SItemUniqueId, filter : string ) : bool
+	{
+		if( filter == "" )
+			return true;
+		return StrFindFirst( StrReplaceAll( StrLower( ItemName( item ) ), " ", "_" ), filter ) >= 0;
+	}
+
+	// The bomb slot to throw from: a charged bomb already in a bomb slot (matching the name if one
+	// was given), else any charged bomb in the bags, put in bomb slot 1 first. False if none.
+	public function ReadyBomb( filter : string, out slot : EEquipmentSlots, out item : SItemUniqueId ) : bool
+	{
+		var w : W3PlayerWitcher;
+		var inv : CInventoryComponent;
+		var all : array< SItemUniqueId >;
+		var i, k : int;
+
+		w = GetWitcherPlayer();
+		if( !w )
+			return false;
+		inv = thePlayer.GetInventory();
+		for( k = 1; k <= 2; k += 1 )
+		{
+			if( w.GetItemEquippedOnSlot( BombSlot( k ), item ) && inv.IsIdValid( item ) && inv.IsItemBomb( item )
+				&& Charges( inv, item ) > 0 && BombMatches( item, filter ) )
+			{
+				slot = BombSlot( k );
+				return true;
+			}
+		}
+		inv.GetAllItems( all );
+		for( i = 0; i < all.Size(); i += 1 )
+		{
+			if( inv.IsItemBomb( all[i] ) && Charges( inv, all[i] ) > 0 && BombMatches( all[i], filter )
+				&& w.EquipItemInGivenSlot( all[i], EES_Petard1, false ) )
+			{
+				item = all[i];
+				slot = EES_Petard1;
+				return true;
+			}
+		}
+		return false;
+	}
+
+	// "<br>Bombs (neuro_bomb(id)): Samum x3, Grapeshot (0: meditate to refill)", or "" with none slotted.
+	public function BombsText() : string
+	{
+		var w : W3PlayerWitcher;
+		var inv : CInventoryComponent;
+		var item : SItemUniqueId;
+		var k, n : int;
+		var t : string;
+
+		w = GetWitcherPlayer();
+		if( !w || IsCiri() )
+			return "";
+		inv = thePlayer.GetInventory();
+		for( k = 1; k <= 2; k += 1 )
+		{
+			if( !w.GetItemEquippedOnSlot( BombSlot( k ), item ) || !inv.IsIdValid( item ) || !inv.IsItemBomb( item ) )
+				continue;
+			n = Charges( inv, item );
+			if( t != "" )
+				t += ", ";
+			if( n > 0 )
+				t += ItemName( item ) + " x" + IntToString( n );
+			else
+				t += ItemName( item ) + " (0: meditate to refill)";
+		}
+		if( t == "" )
+			return "";
+		return "<br>Bombs (neuro_bomb(id)): " + t;
+	}
+
+	// One bomb at the enemy, the same as tapping the throw button with it locked on (like ShootAt).
+	public function ThrowBomb( id : int, filter : string )
+	{
+		var enemy : CActor;
+		var slot : EEquipmentSlots;
+		var item : SItemUniqueId;
+		var label : string;
+		var left : int;
+
+		if( id >= 0 && id < known.Size() )
+			enemy = (CActor)known[id];
+		if( !enemy || !enemy.IsAlive() )
+		{
+			Notify( "bomb: no living target " + IntToString( id ) + ", run neuro_combat first" );
+			return;
+		}
+		Acted();
+		if( Now() < fightPauseUntil )
+		{
+			Notify( "bomb: a sign, potion or shot is still playing, throw again in a moment" );
+			return;
+		}
+		if( thePlayer.HasBuff( EET_Stagger ) || thePlayer.HasBuff( EET_LongStagger ) || thePlayer.HasBuff( EET_Knockdown ) || thePlayer.HasBuff( EET_HeavyKnockdown ) )
+		{
+			Notify( "bomb: Geralt is knocked off balance, throw again in a moment" );
+			return;
+		}
+		if( !thePlayer.IsActionAllowed( EIAB_QuickSlots ) || thePlayer.IsCurrentlyUsingItemL() )
+		{
+			Notify( "bomb: Geralt can't throw right now" );
+			return;
+		}
+		if( !ReadyBomb( filter, slot, item ) )
+		{
+			if( filter != "" )
+				Notify( "bomb: no " + filter + " bomb with charges left (meditate to refill, or neuro_alchemy to brew)" );
+			else
+				Notify( "bomb: no bombs with charges left: brew some (neuro_alchemy), buy them, or meditate to refill" );
+			return;
+		}
+		label = ItemName( item );
+		left = Charges( thePlayer.GetInventory(), item ) - 1;
+		GetWitcherPlayer().SelectQuickslotItem( slot );
+		AimAt( enemy );
+		thePlayer.SetupCombatAction( EBAT_ItemUse, BS_Pressed );
+		thePlayer.SetupCombatAction( EBAT_ItemUse, BS_Released );
+		headingOverride = false;
+		fightPauseUntil = Now() + 1.2;	// an attack in progress waits for the throw
+		Notify( "Threw " + label + " at " + Label( enemy ) + " (" + IntToString( left ) + " left)" );
 	}
 
 	// ----------------------------------------------------------- menus
@@ -2832,13 +3322,13 @@ statemachine class CNeuroProbe
 			if( inv.GetItemQuantity( all[i] ) > 1 )
 				line += " x" + IntToString( inv.GetItemQuantity( all[i] ) );
 			if( kind != "" )
-				line += " (" + kind + ", " + FloatToStringPrec( GearStat( all[i] ), 0 ) + ")";
+				line += " (" + kind + ", " + FloatToStringPrec( GearStat( all[i] ), 0 ) + WornDelta( all[i], kind ) + ")";
 			if( inv.IsItemReadable( all[i] ) && !FactsDoesExist( ReadFact( all[i] ) ) )
 				line += " [unread: neuro_read(" + IntToString( InvId( all[i] ) ) + ")]";
 			if( GetWitcherPlayer().IsItemEquipped( all[i] ) )
 				line += " [EQUIPPED]";
 			else if( kind != "" && !thePlayer.HasRequiredLevelToEquipItem( all[i] ) )
-				line += " [level too low]";
+				line += " [needs level " + IntToString( inv.GetItemLevel( all[i] ) ) + "]";
 			why = ProtectReason( all[i] );
 			if( why != "" && why != "equipped" )
 				line += " [keep: " + why + "]";
@@ -2857,6 +3347,27 @@ statemachine class CNeuroProbe
 		if( shown == 0 )
 			text = "Nothing here<br>";
 		return "Inventory (" + filter + "), " + IntToString( thePlayer.GetMoney() ) + " crowns, " + WeightText() + ":<br>" + text + BetterGearText() + WeightWarning() + DurabilityWarning();
+	}
+
+	// ", +18 vs worn" for gear not worn (RebuildBest first); "" for what's worn or stat-less gear.
+	public function WornDelta( id : SItemUniqueId, kind : string ) : string
+	{
+		var k : int;
+		var d : float;
+
+		if( GetWitcherPlayer().IsItemEquipped( id ) )
+			return "";
+		k = GearIndex( kind );
+		if( k < 0 || !gearBest[k].hasWorn )
+			return ", nothing worn";
+		if( GearStat( id ) == 0 && gearBest[k].wornStat == 0 )
+			return "";
+		d = GearStat( id ) - gearBest[k].wornStat;
+		if( AbsF( d ) < 0.5 )
+			return ", same as worn";
+		if( d > 0 )
+			return ", +" + FloatToStringPrec( d, 0 ) + " vs worn";
+		return ", " + FloatToStringPrec( d, 0 ) + " vs worn";
 	}
 
 	// Gear Geralt can wear now that beats what's worn in the same slot.
@@ -2933,9 +3444,23 @@ statemachine class CNeuroProbe
 	{
 		var id : SItemUniqueId;
 		var menu : CR4InventoryMenu;
+		var kind, lbl, delta : string;
+		var k : int;
+		var before, v, d : float;
+		var hadWorn : bool;
 
 		if( !InvItemById( n, id ) )
 			return;
+		// what the slot had before, for "+18 Damage over the previous one" (gear only)
+		kind = GearKind( id );
+		if( kind != "" )
+		{
+			RebuildBest();
+			k = GearIndex( kind );
+			hadWorn = k >= 0 && gearBest[k].hasWorn;
+			if( hadWorn )
+				before = gearBest[k].wornStat;
+		}
 		if( !thePlayer.HasRequiredLevelToEquipItem( id ) )
 			Notify( "Geralt's level is too low for " + ItemName( id ) );
 		else if( GetWitcherPlayer().IsItemEquipped( id ) )
@@ -2945,7 +3470,21 @@ statemachine class CNeuroProbe
 			menu = (CR4InventoryMenu)CurrentMenu();
 			if( menu )
 				menu.UpdateData();
-			Notify( "Equipped " + ItemName( id ) );
+			if( hadWorn )
+			{
+				thePlayer.GetInventory().GetItemPrimaryStat( id, lbl, v );
+				d = v - before;
+				if( v != 0 || before != 0 )
+				{
+					if( AbsF( d ) < 0.5 )
+						delta = " (same " + NPClean( lbl ) + " as the previous one)";
+					else if( d > 0 )
+						delta = " (+" + FloatToStringPrec( d, 0 ) + " " + NPClean( lbl ) + " over the previous one)";
+					else
+						delta = " (" + FloatToStringPrec( d, 0 ) + " " + NPClean( lbl ) + " below the previous one)";
+				}
+			}
+			Notify( "Equipped " + ItemName( id ) + delta );
 		}
 		else
 			Notify( "Couldn't equip " + ItemName( id ) + " right now" );
@@ -4613,6 +5152,140 @@ statemachine class CNeuroProbe
 		Notify( "Received " + label + BetterGearText() );
 	}
 
+	// Something worth a reaction about a kill (for Neuro's commentary): a finisher, a much stronger
+	// enemy, or Geralt barely alive. Empty when it was an ordinary kill.
+	public function KillMoment( a : CActor ) : string
+	{
+		var npc : CNewNPC;
+		var t : string;
+		var diff : int;
+
+		npc = (CNewNPC)a;
+		if( npc && npc.IsInFinisherAnim() )
+			t += " Finished with a finisher!";
+		// the game's own boss test (actor.ws): a boss ability, or a contract's monster
+		if( npc && ( npc.GetCharacterStats().HasAbilityWithTag( 'Boss' ) || (W3MonsterHuntNPC)npc ) )
+			t += " Contract/boss down!";
+		if( npc )
+		{
+			diff = npc.GetLevel() - thePlayer.GetLevel();
+			if( diff >= 3 )
+				t += " A big kill: it was " + IntToString( diff ) + " levels above Geralt!";
+		}
+		if( thePlayer.GetStatPercents( BCS_Vitality ) < 0.15 )
+			t += " Close call: Geralt is down to " + Pct( thePlayer.GetStatPercents( BCS_Vitality ) ) + ".";
+		return t;
+	}
+
+	// What's within 8 m once a walk arrives: people, doors, notice boards, clues, containers with
+	// something in them. Empty when there's nothing.
+	public function AroundText() : string
+	{
+		var ents : array< CGameplayEntity >;
+		var items : array< SItemUniqueId >;
+		var npc : CNewNPC;
+		var cont : W3Container;
+		var door : CDoorComponent;
+		var merchant : W3MerchantComponent;
+		var names, nm, t : string;
+		var k, people, doors, locked, boards, clues, boxes, herbs, posts : int;
+
+		FindGameplayEntitiesInRange( ents, thePlayer, 8.0, 40 );
+		for( k = 0; k < ents.Size(); k += 1 )
+		{
+			npc = (CNewNPC)ents[k];
+			cont = (W3Container)ents[k];
+			if( npc )
+			{
+				if( npc.IsAlive() && npc.GetVisibility() && !npc.IsHorse() )
+				{
+					people += 1;
+					if( people <= 4 )
+					{
+						nm = NPClean( npc.GetDisplayName() );
+						merchant = (W3MerchantComponent)npc.GetComponentByClassName( 'W3MerchantComponent' );
+						if( merchant && RoleLabel( merchant.GetMapPinType() ) != "" )
+							nm += " (" + RoleLabel( merchant.GetMapPinType() ) + ")";
+						if( names != "" )
+							names += ", ";
+						names += nm;
+					}
+				}
+			}
+			else if( (W3NoticeBoard)ents[k] )
+				boards += 1;
+			else if( (W3MonsterClue)ents[k] )
+				clues += 1;
+			else if( (W3FastTravelEntity)ents[k] )
+				posts += 1;
+			else if( cont )
+			{
+				// same filter as the containers list: herbs counted on their own
+				if( !cont.disableLooting && !cont.IsEmpty() )
+				{
+					items = VisibleItems( cont );
+					if( items.Size() > 0 )
+					{
+						if( (W3Herb)cont )
+							herbs += 1;
+						else
+							boxes += 1;
+					}
+				}
+			}
+			else
+			{
+				// closed doors within 5 m only: open doorways are just clutter
+				door = (CDoorComponent)ents[k].GetComponentByClassName( 'CDoorComponent' );
+				if( door && !door.IsOpen() && VecDistance( thePlayer.GetWorldPosition(), ents[k].GetWorldPosition() ) <= 5.0 )
+				{
+					doors += 1;
+					if( door.IsLocked() )
+						locked += 1;
+				}
+			}
+		}
+		if( people > 4 )
+			names += " and " + IntToString( people - 4 ) + " more";
+		if( names != "" )
+			t = names;
+		if( doors > 0 )
+		{
+			t += ListSep( t ) + IntToString( doors ) + " closed door(s)";
+			if( locked > 0 )
+				t += " (" + IntToString( locked ) + " locked)";
+		}
+		if( boards > 0 )
+			t += ListSep( t ) + "a notice board";
+		if( posts > 0 )
+			t += ListSep( t ) + "a signpost";
+		if( clues > 0 )
+			t += ListSep( t ) + IntToString( clues ) + " clue(s)";
+		if( boxes > 0 )
+			t += ListSep( t ) + IntToString( boxes ) + " container(s) with something in them";
+		if( herbs > 0 )
+			t += ListSep( t ) + IntToString( herbs ) + " herb(s)";
+		if( t == "" )
+			return "";
+		return " Around here: " + t + ".";
+	}
+
+	function ListSep( t : string ) : string
+	{
+		if( t == "" )
+			return "";
+		return "; ";
+	}
+
+	public function StanceText() : string
+	{
+		if( fightStance == 1 )
+			return "defensive (light attacks, steps aside when an attack comes)";
+		if( fightStance == 2 )
+			return "signs (keeps distance, casts the equipped sign whenever stamina allows)";
+		return "aggressive (presses the attack; heavy if you asked for heavy)";
+	}
+
 	public function OnEnemyKilled( a : CActor )
 	{
 		if( defeatStreak > 0 && NPClean( a.GetDisplayName() ) == lastDefeatKey )
@@ -5372,7 +6045,7 @@ statemachine class CNeuroProbe
 		if( herbs > 0 && text != "" )
 			text += "<br>" + IntToString( herbs ) + " herb(s) to pick nearby";
 		if( text != "" )
-			Notify( "On the way:" + text + "<br>Detour with neuro_loot(id) / neuro_attack(id) / neuro_places() then neuro_go(p), or keep walking" );
+			Notify( "On the way:" + text + "<br>Detour with neuro_loot(id) / neuro_attack(id) / neuro_places() then neuro_go(p), or keep walking", false, 'scout' );
 	}
 
 	// ----------------------------------------------------------- map, waypoints, fast travel
@@ -6090,6 +6763,61 @@ statemachine class CNeuroProbe
 		Notify( msg );
 	}
 
+	// The nearest beehive within 20 m (standing, hanging or fallen): the swarm comes from it whether
+	// Geralt looted it, walked under it or shot it down.
+	public function NearestHive( out pos : Vector ) : bool
+	{
+		var ents : array< CGameplayEntity >;
+		var hang : CBeehiveEntity;
+		var stand : W3BeehiveStandingEntity;
+		var i : int;
+		var d, best : float;
+		var found : bool;
+
+		FindGameplayEntitiesInRange( ents, thePlayer, 20.0, 50, '', 0, NULL, 'W3Container' );
+		best = 1000.0;
+		for( i = 0; i < ents.Size(); i += 1 )
+		{
+			hang = (CBeehiveEntity)ents[i];
+			stand = (W3BeehiveStandingEntity)ents[i];
+			if( !hang && !stand )
+				continue;
+			d = VecDistance( thePlayer.GetWorldPosition(), ents[i].GetWorldPosition() );
+			if( d < best )
+			{
+				best = d;
+				pos = ents[i].GetWorldPosition();
+				found = true;
+			}
+		}
+		return found;
+	}
+
+	// Run 25 m away from the nearest beehive while the bee swarm is on Geralt (no hive in sight:
+	// straight back the way he faces).
+	public function EscapeHazard()
+	{
+		var me, away, goal, hive : Vector;
+
+		if( !thePlayer.HasBuff( EET_Swarm ) )
+		{
+			Notify( "escape_hazard: no bee swarm is active" );
+			return;
+		}
+		me = thePlayer.GetWorldPosition();
+		if( NearestHive( hive ) )
+			away = me - hive;
+		else
+			away = VecFromHeading( thePlayer.GetHeading() + 180.0 );
+		away.Z = 0;
+		if( VecLength2D( away ) < 0.5 )
+			away = VecFromHeading( thePlayer.GetHeading() + 180.0 );
+		goal = me + VecNormalize2D( away ) * 25.0;
+		Acted();
+		StartPathWalk( goal, 4.0, "away from the bee swarm" );
+		Notify( "Escaping the bee swarm by routing away from the hive" );
+	}
+
 	public function SetWindupSlowmo( scale : float )
 	{
 		windupOff = scale <= 0 || scale >= 1.0;
@@ -6128,6 +6856,16 @@ statemachine class CNeuroProbe
 		}
 	}
 
+	// The game shows a Talk prompt for this NPC right now. CanStartTalk() says no for people in a
+	// work scene (Elsa behind the bar) even while the game itself offers to talk to them.
+	public function TalkOffered( npc : CNewNPC ) : bool
+	{
+		var ic : CInteractionComponent;
+
+		ic = theGame.GetInteractionsManager().GetActiveInteraction();
+		return ic && ic.GetEntity() == npc && ic.GetActionName() == "Talk";
+	}
+
 	// The Talk interaction runs npc.OnInteraction( "Talk", player ): it plays the NPC's
 	// dialogue, or a greeting voice line when they have nothing to say.
 	public function StartTalk( npc : CNewNPC )
@@ -6137,7 +6875,7 @@ statemachine class CNeuroProbe
 			Notify( "talk: they're gone" );
 		else if( VecDistance2D( thePlayer.GetWorldPosition(), npc.GetWorldPosition() ) > 4.0 )
 			Notify( "talk: couldn't get close enough to " + NPClean( npc.GetDisplayName() ) );
-		else if( !npc.CanStartTalk() )
+		else if( !npc.CanStartTalk() && !TalkOffered( npc ) )
 		{
 			if( npc.IsAtWork() )
 				Notify( "talk: " + NPClean( npc.GetDisplayName() ) + " is busy working" );
@@ -6276,6 +7014,7 @@ state NeuroProbe_Walk in CNeuroProbe
 		guideFails.Clear();
 		guideWhy = "";
 		escaped = false;
+		doorTried = false;
 		WatchdogReset();
 		// callers set walkEntity / lootTarget / walkStyle right after starting the walk
 		SleepOneFrame();
@@ -6350,7 +7089,7 @@ state NeuroProbe_Walk in CNeuroProbe
 		else if( !ok && parent.failReason == "" )
 			parent.failReason = "blocked";
 		if( ok )
-			parent.Notify( "Walk to " + parent.walkLabel + " ended: ok=true, " + FloatToStringPrec( dist, 1 ) + " m left (route: " + parent.routeSource + GuideWhyText() + ")" );
+			parent.Notify( "Walk to " + parent.walkLabel + " ended: ok=true, " + FloatToStringPrec( dist, 1 ) + " m left (route: " + parent.routeSource + GuideWhyText() + ")." + parent.AroundText() );
 		else
 			parent.Notify( "Walk to " + parent.walkLabel + " ended: ok=false, reason=" + parent.failReason + ", " + FloatToStringPrec( dist, 1 ) + " m left (route: " + parent.routeSource + GuideWhyText() + ")" );
 		if( ok )
@@ -6422,7 +7161,12 @@ state NeuroProbe_Walk in CNeuroProbe
 		var ok, done, triedDoor, vaulted : bool;
 		var door : CDoorComponent;
 		var recoveries, snagWp, snagsHere : int;
-		var whiskerMin : float;
+		var whiskerMin, carrotReach, smoothYaw, adv, yieldSpent : float;
+		var yieldWp, slowTicks, zWp : int;
+		var zHigh : float;
+		var now, prevPos : Vector;
+		var avoidDir, avoidWant, carrot : Vector;
+		var snapYaw : bool;
 
 		if( path.Size() == 0 )
 			return true;
@@ -6445,6 +7189,10 @@ state NeuroProbe_Walk in CNeuroProbe
 		FindDoors( 60.0 );
 		whiskerMin = 1.4;
 		snagWp = -1;
+		snapYaw = true;
+		yieldWp = -1;
+		zWp = -1;
+		prevPos = thePlayer.GetWorldPosition();
 		parent.steerActive = true;
 		while( !done )
 		{
@@ -6473,10 +7221,11 @@ state NeuroProbe_Walk in CNeuroProbe
 				ok = true;
 				done = true;
 			}
-			else if( i < path.Size() - 1 && d <= reach )
+			else if( i < path.Size() - 1 && d <= MaxF( reach, carrotReach ) )
 			{
 				i += 1;
 				best = 100000.0;
+				carrotReach = 0;
 			}
 			else if( !parent.steerActive )
 			{
@@ -6509,14 +7258,60 @@ state NeuroProbe_Walk in CNeuroProbe
 					i = aim;
 					best = 100000.0;
 					d = VecDistance2D( pos, path[i] );
+					carrotReach = 0;
 				}
 				parent.steerHeading = VecHeading( path[i] - pos );
-				// whiskers (A.1): slide along stalls, railings and walls before touching them
-				if( !thePlayer.IsUsingHorse() && !thePlayer.IsSwimming() )
+				// carrot: round the corner by aiming up to 1.5 m along the next leg, only where a capsule-
+				// wide line to that point is clear (else straight at the corner, as before); never at a
+				// doorway or for the last point
+				carrotReach = 0;
+				if( i < path.Size() - 1 && !NearDoor( path[i] ) && !NearDoor( path[i + 1] ) && !thePlayer.IsUsingHorse() && !thePlayer.IsSwimming()
+					&& Slope( pos, path[i] ) <= 0.45 && Slope( path[i], path[i + 1] ) <= 0.45 )
+				{
+					adv = MinF( 1.5, 0.5 * VecDistance2D( path[i], path[i + 1] ) );
+					carrot = path[i] + VecNormalize2D( path[i + 1] - path[i] ) * adv;
+					if( adv > 0.3 && world.NavigationLineTest( pos, carrot, 0.45 ) && !NearStuckLine( pos, carrot ) && !ActorOnLine( pos, carrot, 0.75 ) )
+					{
+						parent.steerHeading = VecHeading( carrot - pos );
+						carrotReach = adv + 0.3;
+					}
+				}
+				// whiskers (A.1): slide along stalls, railings and walls before touching them; not at a
+				// doorway point (the guide's line runs through the middle of the frame already)
+				if( !thePlayer.IsUsingHorse() && !thePlayer.IsSwimming() && !NearDoor( path[i] ) )
 					parent.steerHeading = Whiskers( parent.steerHeading, whiskerMin );
+				// the engine's own navmesh avoidance for knee-high clutter (barrels, benches, cart shafts)
+				// the chest-height whiskers pass over; not at doorways or right before a tight corner
+				if( parent.navAvoid && !thePlayer.IsUsingHorse() && !thePlayer.IsSwimming() && !NearDoor( path[i] ) && d > 1.8 )
+				{
+					avoidDir = VecFromHeading( parent.steerHeading );
+					avoidWant = avoidDir;
+					thePlayer.GetMovingAgentComponent().AdjustRequestedMovementDirectionNavMesh( avoidDir, 2.5, 90.0, 10, 4, avoidWant );
+					parent.steerHeading = VecHeading( avoidDir );
+				}
+				// smoothing: 100 ms time constant on the 0.1 s tick (alpha 0.632), so whisker/avoidance
+				// flicker is damped; snaps at doorways, on turns over 110 deg and after a recovery move
+				if( snapYaw || NearDoor( path[i] ) || AbsF( AngleDistance( parent.steerHeading, smoothYaw ) ) > 110.0 )
+					smoothYaw = parent.steerHeading;
+				else
+					smoothYaw = AngleNormalize( smoothYaw + 0.632 * AngleDistance( parent.steerHeading, smoothYaw ) );
+				snapYaw = false;
+				parent.steerHeading = smoothYaw;
 				parent.steerSpeed = 1.0;
 				if( i == path.Size() - 1 && d < 2.5 )
 					parent.steerSpeed = 0.6;
+				// someone in the doorway ahead: wait for them (up to 1 s per doorway point) instead of
+				// pushing in; after that, on through, the bodies slide past each other
+				if( i != yieldWp )
+				{
+					yieldWp = i;
+					yieldSpent = 0;
+				}
+				if( NearDoor( path[i] ) && d < 3.0 && yieldSpent < 1.0 && ActorNear( path[i], 1.5 ) )
+				{
+					parent.steerSpeed = 0;
+					yieldSpent += 0.1;
+				}
 				// the route steps up a ledge right ahead (engine routes use NPC climb spots): let
 				// the game's climb take it, at walking pace so it climbs rather than vaults
 				parent.climbOK = path[i].Z > pos.Z + 0.9 && VecDistance2D( pos, path[i] ) < 3.0 && !thePlayer.IsUsingHorse();
@@ -6540,6 +7335,41 @@ state NeuroProbe_Walk in CNeuroProbe
 				Sleep( 0.1 );
 				if( Watchdog() )
 					done = true;
+				now = thePlayer.GetWorldPosition();
+				// 5. knocked or fallen off (a dock, a balcony): far below the corner he's next to, feet
+				// on the ground again -> re-plan from here now, not after the stuck timer
+				// (only after a real drop: a ladder top or tall ledge above him is also "far above", and
+				// fired this at once before he could climb)
+				if( i != zWp )
+				{
+					zWp = i;
+					zHigh = now.Z;
+				}
+				zHigh = MaxF( zHigh, now.Z );
+				if( !done && now.Z < path[i].Z - 2.5 && zHigh - now.Z > 1.5 && VecDistance2D( now, path[i] ) < 3.0 && !thePlayer.IsInAir() && !thePlayer.IsFalling() )
+				{
+					parent.Notify( "Dropped below the route: finding a new way" );
+					parent.failReason = "blocked";
+					done = true;
+				}
+				// 4. pushing on but barely moving for 0.3 s (not while waiting at a door) with something
+				// low in front and clear at chest height (a fence, a low wall): vault now
+				if( parent.steerSpeed > 0.5 && VecDistance2D( now, prevPos ) < 0.1 )
+					slowTicks += 1;
+				else
+					slowTicks = 0;
+				prevPos = now;
+				if( !done && slowTicks >= 3 && !vaulted && parent.Now() >= pauseUntil
+					&& RayHitDist( parent.steerHeading, 0.45, 1.1 ) < 1.1 && RayHitDist( parent.steerHeading, 1.35, 1.1 ) >= 1.1 )
+				{
+					vaulted = true;
+					slowTicks = 0;
+					parent.climbOK = true;
+					parent.steerSpeed = 1.0;
+					Sleep( 1.0 );
+					parent.climbOK = false;
+					snapYaw = true;
+				}
 
 				// stuck = not getting closer to the corner (sliding along a wall still "moves")
 				d = VecDistance2D( thePlayer.GetWorldPosition(), path[i] );
@@ -6574,6 +7404,8 @@ state NeuroProbe_Walk in CNeuroProbe
 					if( snagsHere >= 5 )
 						recoveries = 4;
 					door = parent.FindDoorToward( path[i] );
+					if( !door && parent.foundLocked && VecDistance2D( parent.lockedDoorPos, thePlayer.GetWorldPosition() ) <= 3.0 )
+						recoveries = 4;		// a locked door in the way: no use retrying it
 					if( door && !triedDoor && VecDistance2D( door.GetWorldPosition(), thePlayer.GetWorldPosition() ) <= 3.0 )
 					{
 						// 1. a closed door the cone missed (approached at a slant)
@@ -6593,6 +7425,7 @@ state NeuroProbe_Walk in CNeuroProbe
 						if( parent.foundLocked )
 						{
 							parent.failReason = "locked_door";
+							parent.RememberStuckSpot( parent.lockedDoorPos );
 							parent.Notify( "A locked door is in the way" );
 						}
 						done = true;
@@ -6632,6 +7465,7 @@ state NeuroProbe_Walk in CNeuroProbe
 					}
 					best = 100000.0;
 					sinceBetter = 0;
+					snapYaw = true;
 				}
 			}
 		}
@@ -6718,13 +7552,78 @@ state NeuroProbe_Walk in CNeuroProbe
 		return len;
 	}
 
+	// Rise or drop per metre between two points (stairs: well over 0.45).
+	function Slope( a : Vector, b : Vector ) : float
+	{
+		return AbsF( b.Z - a.Z ) / MaxF( VecDistance2D( a, b ), 0.1 );
+	}
+
+	// People and animals (not Geralt, not the hidden guide) within range of Geralt.
+	function ActorsAround( range : float ) : array< CActor >
+	{
+		var all, res : array< CActor >;
+		var k : int;
+
+		all = GetActorsInRange( thePlayer, range, 30, '', true );
+		for( k = 0; k < all.Size(); k += 1 )
+			if( all[k] != thePlayer && all[k].GetVisibility() )
+				res.PushBack( all[k] );
+		return res;
+	}
+
+	// Someone standing within dist of the line a -> b (2D, same floor give or take 1.5 m).
+	function ActorOnLine( a : Vector, b : Vector, dist : float ) : bool
+	{
+		var near : array< CActor >;
+		var k : int;
+		var p, ab : Vector;
+		var t, len2 : float;
+
+		near = ActorsAround( 4.0 );
+		ab = b - a;
+		len2 = ab.X * ab.X + ab.Y * ab.Y;
+		if( len2 < 0.01 )
+			return false;
+		for( k = 0; k < near.Size(); k += 1 )
+		{
+			p = near[k].GetWorldPosition();
+			if( AbsF( p.Z - a.Z ) > 1.5 )
+				continue;
+			t = ( ( p.X - a.X ) * ab.X + ( p.Y - a.Y ) * ab.Y ) / len2;
+			if( t < 0 || t > 1 )
+				continue;
+			if( VecDistance2D( p, a + ab * t ) < dist )
+				return true;
+		}
+		return false;
+	}
+
+	// Someone within dist of a spot (2D, same floor give or take 1.5 m).
+	function ActorNear( spot : Vector, dist : float ) : bool
+	{
+		var near : array< CActor >;
+		var k : int;
+		var p : Vector;
+
+		near = ActorsAround( 4.5 );
+		for( k = 0; k < near.Size(); k += 1 )
+		{
+			p = near[k].GetWorldPosition();
+			if( AbsF( p.Z - spot.Z ) <= 1.5 && VecDistance2D( p, spot ) < dist )
+				return true;
+		}
+		return false;
+	}
+
 	// One line per snag, for finding out what Geralt catches on (script log).
 	function Snag( path : array< Vector >, i : int )
 	{
 		var me, door : Vector;
-		var h, dd : float;
+		var h, dd, ad : float;
 		var k : int;
 		var text : string;
+		var near : array< CActor >;
+		var who : CActor;
 
 		me = thePlayer.GetWorldPosition();
 		h = VecHeading( path[i] - me );
@@ -6745,6 +7644,21 @@ state NeuroProbe_Walk in CNeuroProbe
 		text += ", door " + FloatToStringPrec( dd, 1 ) + " m, rays -45/0/+45: " + FloatToStringPrec( RayHitDist( h - 45.0, 1.35, 1.5 ), 1 )
 			+ "/" + FloatToStringPrec( RayHitDist( h, 1.35, 1.5 ), 1 ) + "/" + FloatToStringPrec( RayHitDist( h + 45.0, 1.35, 1.5 ), 1 )
 			+ " shin " + FloatToStringPrec( RayHitDist( h, 0.45, 1.1 ), 1 ) + ", interior " + NPBool( thePlayer.IsInInterior() ) + ", route " + parent.routeSource;
+		// the nearest person or animal (do NPCs cause snags at all?)
+		near = ActorsAround( 2.5 );
+		ad = 1000.0;
+		for( k = 0; k < near.Size(); k += 1 )
+		{
+			if( VecDistance2D( near[k].GetWorldPosition(), me ) < ad )
+			{
+				ad = VecDistance2D( near[k].GetWorldPosition(), me );
+				who = near[k];
+			}
+		}
+		if( who )
+			text += ", actor " + NPClean( who.GetDisplayName() ) + " " + FloatToStringPrec( ad, 1 ) + " m moving " + NPBool( who.IsMoving() );
+		else
+			text += ", no actor within 2.5 m";
 		parent.NPLog( "snag", text );
 	}
 
@@ -6829,7 +7743,9 @@ state NeuroProbe_Walk in CNeuroProbe
 	// about it, but a fresh start point often gets round a corner he snagged on).
 	// Long trips: follow roads toward the goal (the horse's own road query), steer around obstacles
 	// off-road (the horse's avoidance), stay out of deep water unless exploring. Every 4 s without
-	// real progress, plan and walk one leg with the grid planner. The last 70 m: planner only.
+	// real progress, plan and walk one leg with the grid planner. The last 35 m: the normal route (guide,
+	// then planner) via PathWalk. Only on travel style "road": on the 175 m test it took 71 s against
+	// ~60 s for guide hops.
 	latent function RoadWalk( goal : Vector, range : float ) : bool
 	{
 		var mac : CMovingAgentComponent;
@@ -6843,7 +7759,7 @@ state NeuroProbe_Walk in CNeuroProbe
 		{
 			me = thePlayer.GetWorldPosition();
 			d = VecDistance2D( me, goal );
-			if( d < 70.0 )
+			if( d < 35.0 )
 				break;
 			desired = VecNormalize2D( goal - me );
 			dir = desired;
@@ -7077,13 +7993,14 @@ state NeuroProbe_Walk in CNeuroProbe
 		ci = 0;
 		aim = cands[0];
 		// 3.0x walks the guide 4.1 m/s instead of 1.55 (measured on open ground; 2.2x: 3.6); near
-		// doors it clipped door frames and stalled, so 1.0x indoors and when it starts near a door
+		// doors it clipped door frames and stalled, so 1.0x when it starts near a door (Geralt being
+		// indoors doesn't matter: waiting at a door, that kept a guide from 30 m out at walking pace)
 		FindDoors( 150.0 );
 		for( k = 0; k < doorPos.Size(); k += 1 )
 			if( VecDistance2D( doorPos[k], aim ) < 12.0 )
 				nearDoor = true;
 		speed = "3.0";
-		if( thePlayer.IsInInterior() || nearDoor )
+		if( nearDoor )
 			speed = "1.0";
 		// '/' in the template path becomes '\' in Lua: a backslash in a script string is an escape.
 		// One guide is kept between walks (parked by GuideGone): a teleported guide sets off at once,
@@ -7273,7 +8190,7 @@ state NeuroProbe_Walk in CNeuroProbe
 	// Out of the building by the nearest door: a guide to a point 1 m inside it (inside one house the
 	// guide works; plain steering got lost among the tables), then 2.5 m on through it (the threshold
 	// still counts as inside). True when he got out.
-	latent function LeaveBuilding() : bool
+	latent function LeaveBuilding( stepOut : bool ) : bool
 	{
 		var door, inside, doorIn, outside, beyond, p : Vector;
 		var path : array< Vector >;
@@ -7293,6 +8210,10 @@ state NeuroProbe_Walk in CNeuroProbe
 			ok = Follow( path, 1.0 );
 		else
 			ok = PlannerWalk( doorIn, 1.0 );	// he's in a pocket the guide won't enter (behind the bar)
+		// at the door: the outdoor guide can start now; its meet-halfway step walks him out through the
+		// open doorway (stepping out first is the fallback when that doesn't work)
+		if( !stepOut )
+			return ok;
 		// the way out: of the spots 3 m round the door with a clear line from it, the one farthest from
 		// where he started, i.e. straight out (the line Geralt->door crossed the wall at a slant into the
 		// frame; a "wall between" test failed too: the ray from inside passes the open doorway)
@@ -7403,7 +8324,7 @@ state NeuroProbe_Walk in CNeuroProbe
 		if( raw.Size() == 0 )
 			return;
 		world = theGame.GetWorld();
-		FindDoors( 60.0 );
+		// doorPos: GuideRoute (the only caller) scanned 150 m round the same spot just before
 		path.PushBack( raw[0] );
 		last = raw[0];
 		for( j = 1; j < raw.Size() - 1; j += 1 )
@@ -7444,17 +8365,36 @@ state NeuroProbe_Walk in CNeuroProbe
 		var path : array< Vector >;
 		var mode, attempt : int;
 		var ok, planned, guided, stepped : bool;
-		var spot : Vector;
+		var spot, me, end : Vector;
+
+		// short and clear outdoors: just walk it. The guide costs ~5 s to start and the planner steps
+		// carefully; Follow still has whiskers and snag recovery, and a failure falls through below
+		me = thePlayer.GetWorldPosition();
+		end = parent.SnapToWalkable( goal );
+		if( VecDistance2D( end, goal ) > 1.0 )
+			end = goal;
+		if( !thePlayer.IsSwimming() && VecDistance2D( me, goal ) < 30.0 && AbsF( end.Z - me.Z ) < 3.0
+			&& !thePlayer.IsInInterior() && !UnderRoof( me )
+			&& theGame.GetWorld().NavigationLineTest( me, end, 0.4 ) && !WallBetween( me, end ) && !NearStuckLine( me, end )
+			&& NPTW3SEDirectWalkable( me, end ) )
+		{
+			path.PushBack( end );
+			parent.routeSource = "direct";
+			ok = Follow( path, range );
+			if( ok || parent.steerCancelled )
+				return ok;
+			path.Clear();
+		}
 
 		// first choice: the engine's navmesh route, walked by a hidden guide (GuideRoute). Indoors with the goal
 		// beyond the walls: a guide follows Geralt out of a house but not into one (it wanders round
 		// outside for a minute), so leave by the door first
 		if( !thePlayer.IsSwimming() && !escaped && ( thePlayer.IsInInterior() || UnderRoof( thePlayer.GetWorldPosition() ) )
 			&& !UnderRoof( goal ) && WallBetween( thePlayer.GetWorldPosition(), goal )
-			&& VecDistance2D( thePlayer.GetWorldPosition(), goal ) > 12.0 )
+			&& VecDistance2D( thePlayer.GetWorldPosition(), goal ) > 12.0 && !doorTried )
 		{
-			escaped = true;
-			stepped = LeaveBuilding();
+			doorTried = true;
+			stepped = LeaveBuilding( false );
 		}
 		if( !thePlayer.IsSwimming() )
 		{
@@ -7478,7 +8418,7 @@ state NeuroProbe_Walk in CNeuroProbe
 				&& ( guideWhy == "no meet" || guideWhy == "no start" || guideWhy == "stalled" ) )
 			{
 				escaped = true;
-				stepped = LeaveBuilding();
+				stepped = LeaveBuilding( true );
 				if( stepped )
 				{
 					guideFails.Clear();
@@ -7834,6 +8774,7 @@ state NeuroProbe_Walk in CNeuroProbe
 	private var guideFails : array< Vector >;	// goals the guide couldn't reach this walk: don't ask again
 	private var guideWhy : string;		// why the guide gave up last: no start, no meet, stalled, timeout
 	private var escaped : bool;		// stepped out of a dead end once this walk
+	private var doorTried : bool;		// went to the door (overlap version) once this walk
 
 	function FindDoors( range : float )
 	{
@@ -8073,6 +9014,13 @@ state NeuroProbe_Loot in CNeuroProbe
 		{
 			parent.Notify( "loot: couldn't reach " + parent.ContainerName( c ) + " (" + FloatToStringPrec( VecDistance2D( me, there ), 1 ) + " m away, height " + FloatToStringPrec( there.Z - me.Z, 1 ) + " m)" );
 		}
+		else if( parent.sweepOn && (W3Herb)c )
+		{
+			// sweep: herbs go straight into the bag, no window flashing for every plant
+			parent.SweepTally( c );
+			c.TakeAllItems();
+			Sleep( 0.3 );
+		}
 		else
 		{
 			c.ShowLoot();
@@ -8081,6 +9029,19 @@ state NeuroProbe_Loot in CNeuroProbe
 			if( !popup )
 			{
 				parent.Notify( "loot: the loot window didn't open" );
+			}
+			else if( parent.sweepOn )
+			{
+				// sweep: chat sees the window for a moment, then everything is taken
+				parent.SweepTally( c );
+				Sleep( 1.2 );
+				popup = parent.GetLootPopup();
+				if( popup )
+					popup.OnPopupTakeAllItems();
+				Sleep( 0.3 );
+				popup = parent.GetLootPopup();
+				if( popup )
+					popup.OnCloseLootWindow();
 			}
 			else
 			{
@@ -8293,9 +9254,11 @@ state NeuroProbe_Fight in CNeuroProbe
 	entry function FightEntry()
 	{
 		var enemy, nextEnemy : CActor;
-		var hp0, hpStart, hpLast, lastDrop : float;
-		var reached, nudged, going, flyTold : bool;
+		var hp0, hpStart, hpLast, lastDrop, lastDodge : float;
+		var dodgeSide, waited : float;
+		var reached, nudged, going, flyTold, downTold : bool;
 		var label : string;
+		var misses : int;
 
 		enemy = parent.fightTarget;
 		if( !enemy || !enemy.IsAlive() )
@@ -8307,6 +9270,7 @@ state NeuroProbe_Fight in CNeuroProbe
 		parent.steerCancelled = false;
 		reached = true;
 		going = true;
+		dodgeSide = 1.0;
 		while( going )
 		{
 			label = parent.Label( enemy );
@@ -8316,11 +9280,31 @@ state NeuroProbe_Fight in CNeuroProbe
 			lastDrop = parent.Now();
 			nudged = false;
 			flyTold = false;
+			downTold = false;		// per target: a new target starts fresh
+			misses = 0;
 			if( parent.DrawFor( enemy ) )
 				Sleep( 1.0 );
 
 			while( enemy.IsAlive() && thePlayer.IsAlive() && !parent.steerCancelled )
 			{
+				// knocked down (Aard, a heavy blow): once per knockdown, again after it stands up
+				if( enemy.HasBuff( EET_Knockdown ) || enemy.HasBuff( EET_HeavyKnockdown ) )
+				{
+					if( !downTold )
+					{
+						downTold = true;
+						parent.Notify( label + " knocked down: free hits now" );
+					}
+				}
+				else
+					downTold = false;
+				// no sign chosen for the stance: tell her when one is ready (her call which), at most every 8 s
+				if( parent.fightStance != 2 && !parent.stanceSign && SignReady() && thePlayer.GetStatPercents( BCS_Stamina ) >= 0.99
+					&& parent.Now() - parent.lastStaminaCue > 8.0 )
+				{
+					parent.lastStaminaCue = parent.Now();
+					parent.Notify( "Stamina full: a sign is ready (equipped " + parent.SignText( GetWitcherPlayer().GetEquippedSign() ) + "). sign(...) to cast one", false, 'stamina' );
+				}
 				// a sign or potion is playing: don't cancel it with a swing
 				if( parent.Now() < parent.fightPauseUntil )
 					Sleep( 0.1 );
@@ -8339,19 +9323,83 @@ state NeuroProbe_Fight in CNeuroProbe
 						Sleep( 0.5 );
 					lastDrop = parent.Now();
 				}
+				else if( parent.fightStance == 2 && SignReady() )
+				{
+					// signs stance: keep some room, then the equipped sign whenever stamina allows
+					if( VecDistance2D( thePlayer.GetWorldPosition(), enemy.GetWorldPosition() ) < 3.0 )
+					{
+						FightDodge( enemy, 180.0 );
+						Sleep( 0.6 );
+					}
+					parent.AimAt( enemy );
+					thePlayer.SetupCombatAction( EBAT_CastSign, BS_Pressed );
+					parent.headingOverride = false;
+					Sleep( 1.2 );
+					lastDrop = parent.Now();
+				}
+				else if( parent.fightStance != 2 && parent.stanceSign && SignReady()
+					&& VecDistance2D( thePlayer.GetWorldPosition(), enemy.GetWorldPosition() ) < 6.0 )
+				{
+					// her chosen sign, when stamina allows: aggressive casts it up close, defensive steps
+					// back first so the cast isn't interrupted
+					if( parent.fightStance == 1 && VecDistance2D( thePlayer.GetWorldPosition(), enemy.GetWorldPosition() ) < 3.5 )
+					{
+						FightDodge( enemy, 180.0 );
+						Sleep( 0.6 );
+					}
+					parent.AimAt( enemy );
+					thePlayer.SetupCombatAction( EBAT_CastSign, BS_Pressed );
+					parent.headingOverride = false;
+					parent.Notify( "Cast " + parent.SignText( GetWitcherPlayer().GetEquippedSign() ) + " at " + parent.Label( enemy ) + " (stance sign)" );
+					Sleep( 1.2 );
+					lastDrop = parent.Now();
+				}
+				else if( parent.fightStance == 1 && parent.lastWindNpc == enemy && parent.Now() - parent.lastWindAt < 0.8
+					&& parent.Now() - lastDodge > 1.5 && !parent.IsCiri() )
+				{
+					// defensive stance: its attack is coming, step aside (alternating sides, not every time:
+					// a 1.5 s cooldown, so it's a human-ish reflex, not frame-perfect)
+					dodgeSide = -dodgeSide;
+					FightDodge( enemy, 90.0 * dodgeSide );
+					lastDodge = parent.Now();
+					Sleep( 0.6 );
+				}
 				else
 				{
 					reached = CloseIn( enemy, 2.5, 6.0 );
 					if( !reached )
+					{
+						// a wolf backing off or circling isn't out of reach: chase a close one again
+						misses += 1;
+						if( misses < 3 && enemy.IsAlive() && !parent.steerCancelled
+							&& VecDistance2D( thePlayer.GetWorldPosition(), enemy.GetWorldPosition() ) < 10.0 )
+						{
+							reached = true;
+							continue;
+						}
 						break;
+					}
+					misses = 0;
 					parent.AimAt( enemy );
-					if( parent.fightHeavy )
+					// defensive and signs stances swing light only (quick recovery)
+					if( parent.fightHeavy && parent.fightStance == 0 )
 						thePlayer.SetupCombatAction( EBAT_HeavyAttack, BS_Released );
 					else
 						thePlayer.SetupCombatAction( EBAT_LightAttack, BS_Pressed );
 					parent.headingOverride = false;
-					if( parent.fightHeavy )
+					if( parent.fightHeavy && parent.fightStance == 0 )
 						Sleep( 1.4 );
+					else if( parent.fightStance == 1 )
+					{
+						// defensive: watch for its attack while the swing plays (a 0.75 s blind wait made the
+						// dodge late: a wolf's lunge landed first); the next tick dodges
+						for( waited = 0; waited < 0.75; waited += 0.05 )
+						{
+							Sleep( 0.05 );
+							if( parent.lastWindNpc == enemy && parent.Now() - parent.lastWindAt < 0.3 && parent.Now() - lastDodge > 1.5 )
+								break;
+						}
+					}
 					else
 						Sleep( 0.75 );
 
@@ -8385,21 +9433,50 @@ state NeuroProbe_Fight in CNeuroProbe
 					nextEnemy = parent.NearestAttacker( 20.0, enemy );
 				if( nextEnemy )
 				{
-					parent.Notify( label + " is dead. Now fighting next target: " + parent.Label( nextEnemy ) + ". Enemies left:<br>" + parent.EnemiesText( 30.0 ) );
+					parent.Notify( label + " is dead." + parent.KillMoment( enemy ) + " Now fighting next target: " + parent.Label( nextEnemy ) + ". Enemies left:<br>" + parent.EnemiesText( 30.0 ) );
 					enemy = nextEnemy;
 					parent.fightTarget = nextEnemy;
 					going = true;
 				}
 				else
-					parent.Notify( label + " is dead. Enemies left:<br>" + parent.EnemiesText( 30.0 ) );
+					parent.Notify( label + " is dead." + parent.KillMoment( enemy ) + " Enemies left:<br>" + parent.EnemiesText( 30.0 ) );
 			}
 			else if( !reached )
-				parent.Notify( "Couldn't reach " + label + " (" + FloatToStringPrec( VecDistance2D( thePlayer.GetWorldPosition(), enemy.GetWorldPosition() ), 1 ) + " m away)" );
+				parent.Notify( "Couldn't reach " + label + " (" + FloatToStringPrec( VecDistance2D( thePlayer.GetWorldPosition(), enemy.GetWorldPosition() ), 1 ) + " m away)" + parent.UnreachHint( enemy ) );
 			else if( thePlayer.IsAlive() )
 				parent.Notify( "Stopped attacking " + label + ": HP " + parent.Pct( hpStart ) + " -> " + parent.Pct( enemy.GetHealthPercents() ) );
 		}
 		parent.fightTarget = NULL;
 		parent.GotoState( 'NeuroProbe_Idle' );
+	}
+
+	// The equipped sign can go now (Geralt, stamina enough).
+	function SignReady() : bool
+	{
+		var witcher : W3PlayerWitcher;
+
+		if( parent.IsCiri() )
+			return false;
+		witcher = GetWitcherPlayer();
+		if( !witcher )
+			return false;
+		return thePlayer.HasStaminaToUseSkill( SignEnumToSkillEnum( witcher.GetEquippedSign() ), false );
+	}
+
+	// A dodge relative to the enemy (90 = to its left, -90 right, 180 back), inside the fight loop. (Evade
+	// stops the fight state, so it can't be used from here.)
+	function FightDodge( enemy : CActor, offset : float )
+	{
+		var player : CR4Player;
+		var h : float;
+
+		h = AngleNormalize180( VecHeading( enemy.GetWorldPosition() - thePlayer.GetWorldPosition() ) + offset );
+		player = thePlayer;
+		player.rawPlayerHeading = h;
+		parent.overrideHeading = h;
+		parent.headingOverride = true;
+		GetWitcherPlayer().EvadePressed( EBAT_Dodge );
+		parent.headingOverride = false;
 	}
 
 	latent function CloseIn( enemy : CActor, reach : float, maxSecs : float ) : bool
@@ -8601,6 +9678,37 @@ exec function neuro_walk_ahead( optional metres : float )
 	NeuroProbe().StartLatentWalk( thePlayer.GetWorldPosition() + dist * thePlayer.GetHeadingVector(), "ahead " + FloatToString( dist ) + "m" );
 }
 
+// How Geralt fights from now on: aggressive, defensive or signs. Neuro still picks targets and every
+// sign, potion and dodge she asks for; the stance only shapes the attack loop.
+exec function neuro_stance( style : name, optional sign : name )
+{
+	var p : CNeuroProbe;
+	var witcher : W3PlayerWitcher;
+	var t : string;
+
+	p = NeuroProbe();
+	if( style == 'defensive' )
+		p.fightStance = 1;
+	else if( style == 'signs' )
+		p.fightStance = 2;
+	else
+		p.fightStance = 0;
+	// a sign with the stance: equipped now (not cast), and aggressive/defensive use it when stamina allows
+	p.stanceSign = false;
+	witcher = GetWitcherPlayer();
+	if( sign != '' && witcher )
+	{
+		if( sign == 'igni' )			witcher.SetEquippedSign( ST_Igni );
+		else if( sign == 'aard' )		witcher.SetEquippedSign( ST_Aard );
+		else if( sign == 'quen' )		witcher.SetEquippedSign( ST_Quen );
+		else if( sign == 'yrden' )		witcher.SetEquippedSign( ST_Yrden );
+		else if( sign == 'axii' )		witcher.SetEquippedSign( ST_Axii );
+		p.stanceSign = true;
+		t = ", sign " + p.SignText( witcher.GetEquippedSign() ) + " whenever stamina allows";
+	}
+	p.Notify( "Fighting stance: " + p.StanceText() + t );
+}
+
 // Continue the walk a fight interrupted (same goal, person, and talk or loot at the end).
 exec function neuro_resume_walk()
 {
@@ -8650,6 +9758,12 @@ exec function neuro_containers( optional range : float )
 exec function neuro_loot( id : int )
 {
 	NeuroProbe().Loot( id );
+}
+
+// Loot every container and body free to take within <radius> m (12 by default, 15 at most), one by one.
+exec function neuro_loot_sweep( optional radius : float )
+{
+	NeuroProbe().StartSweep( radius );
 }
 
 // With the loot window open: take everything.
@@ -8882,6 +9996,19 @@ exec function neuro_close_menu()
 }
 
 // One crossbow bolt at enemy <id>; knocks flying enemies down. Doesn't end an attack.
+// neuro_bomb(id): throw a bomb at enemy id; neuro_bomb(id, samum) picks which bomb by name.
+exec function neuro_bomb( id : int, optional bomb : name )
+{
+	var f : string;
+
+	if( NeuroProbe().CiriCant( "Bombs" ) )
+		return;
+	f = StrLower( NameToString( bomb ) );
+	if( f == "none" )
+		f = "";
+	NeuroProbe().ThrowBomb( id, f );
+}
+
 exec function neuro_shoot( id : int )
 {
 	if( NeuroProbe().CiriCant( "The crossbow" ) )
@@ -8893,6 +10020,12 @@ exec function neuro_shoot( id : int )
 exec function neuro_retreat()
 {
 	NeuroProbe().Retreat();
+}
+
+// Run away from the nearest beehive while bee-swarm damage is active.
+exec function neuro_escape_hazard()
+{
+	NeuroProbe().EscapeHazard();
 }
 
 // After a kill, go on to the next enemy (default on).

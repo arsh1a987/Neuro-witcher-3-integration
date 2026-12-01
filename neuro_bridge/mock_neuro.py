@@ -24,14 +24,21 @@ def show(msg):
 async def feed(ws):
     open(FILE, "a").close()
     pos = os.path.getsize(FILE)
+    pending = ""
     while True:
         await asyncio.sleep(0.3)
-        if os.path.getsize(FILE) <= pos:
+        size = os.path.getsize(FILE)
+        if size < pos:
+            pos = 0
+            pending = ""
+        if size <= pos:
             continue
         with open(FILE, encoding="utf-8") as f:
             f.seek(pos)
-            lines = f.read().splitlines()
+            pending += f.read()
             pos = f.tell()
+        lines = pending.split("\n")
+        pending = lines.pop()
         for line in filter(None, (l.strip() for l in lines)):
             name, _, args = line.partition(" ")
             msg = {"command": "action", "data": {"id": "a%d" % next(ids), "name": name}}
