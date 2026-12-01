@@ -68,7 +68,7 @@ Around that:
 - **Getting stuck:** he tries, in order, the door, a vault, then a sidestep.
 - **Fallback:** a grid planner over navmesh probes takes over if the guide can't find a way.
 
-Short walks (under 30 m, outdoors, with a clear navmesh line) skip the guide and go straight.
+Short walks (under 30 m, outdoors, with a clear navmesh line) skip the guide and go straight, if TW3SE's `world.walk` also finds the line walkable (floors, slopes, steps, water, clearance). When it says no, the reason goes to the script log.
 
 Walks end with a result Neuro can act on: `ok`, or a reason such as `blocked`, `locked_door`, `no_route`, `timed_out`, `interrupted` or `interrupted_combat`. A walk interrupted by a fight can be continued with `resume_walk`.
 
@@ -80,6 +80,14 @@ Walks end with a result Neuro can act on: `ok`, or a reason such as `blocked`, `
 - **Damage with no attacker:** bees, fire, poison and bleeding bring a warning every 10 s while they last.
   - **Bees:** the bridge makes her close any open window and run from the nearest beehive (`escape_hazard`); signs can't target a hive.
   - **Low HP:** below 35% HP, while something is still hurting him, the bridge makes her drink a healing potion (or eat, or stop).
+- **Enemies that hit too hard:** a single blow worth 40% or more of his health brings a warning (don't trade blows: Quen, dodge, crossbow, bombs or retreat), and the enemy is tagged `[Hits hard]` in the combat readout.
+
+## Staying alive over a long run
+
+- **Message boxes:** the game's yes/no and ok/cancel boxes would otherwise wait for a key press. Neuro gets the text and options, and the bridge makes her answer with `popup_choose(n)`.
+- **Autosave:** a quick save every 3 minutes while nothing is going on (no fight, scene, menu, swimming or damage over time, HP over 30%). It reuses the single quick-save slot; other saves aren't touched.
+- **Dying at the same spot:** deaths within 40 m and 15 minutes of each other count as the same place, whatever killed him. From the second one she gets advice, and from the third, `load_older` loads the save before the last one in case the checkpoint itself is the trap. This is on top of the existing advice for losing to the same enemy again.
+- **Stalled quests:** if the tracked objective hasn't changed for 15 minutes, she gets ideas for moving it on (Witcher Senses, talking to people, another quest).
 
 ## Looting, gear and messages
 

@@ -115,6 +115,8 @@ function NPLogHitTaken( action : W3DamageAction )
 	var attackName	: string;
 	var parried, countered : bool;
 	var probe : CNeuroProbe;
+	var hitter : CActor;
+	var maxHp : float;
 
 	attack = (W3Action_Attack)action;
 	attacker = "none";
@@ -147,6 +149,11 @@ function NPLogHitTaken( action : W3DamageAction )
 		probe.lastHitTime = probe.Now();
 		probe.Notify( "Geralt hit by " + attacker + ", HP " + probe.Pct( thePlayer.GetStatPercents( BCS_Vitality ) ) + probe.HitAdvice() );
 	}
+	// one blow worth 40 %+ of his health: that enemy is too strong to trade blows with
+	hitter = (CActor)action.attacker;
+	maxHp = thePlayer.GetStatMax( BCS_Vitality );
+	if( hitter && maxHp > 0 && action.GetDamageDealt() >= 0.4 * maxHp )
+		probe.HardHit( hitter, action.GetDamageDealt() / maxHp );
 }
 
 // ------------------------------------------------------------------ dialogue

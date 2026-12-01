@@ -31,17 +31,17 @@ function NPF( f : float ) : string
 }
 
 // TW3SE's world.walk checks floors, slopes, steps, water and clearance along a short direct leg.
-// If the query is unavailable or rejects the leg, the regular route planners remain the fallback.
-function NPTW3SEDirectWalkable( startPos : Vector, endPos : Vector ) : bool
+// "yes", "no: <why>" (TW3SE's reason), or "unknown: <error>" when the query itself failed (e.g. a
+// TW3SE version without it). Only ok decides: reached is the point the check got to, a Vector.
+function NPTW3SEWalkCheck( startPos : Vector, endPos : Vector ) : string
 {
-	var reply : string;
-
-	reply = TW3SE_Lua( "local a = {X = " + FloatToStringPrec( startPos.X, 2 ) + ", Y = " + FloatToStringPrec( startPos.Y, 2 ) + ", Z = " + FloatToStringPrec( startPos.Z, 2 ) + ", W = 1}; "
+	return TW3SE_Lua( "local a = {X = " + FloatToStringPrec( startPos.X, 2 ) + ", Y = " + FloatToStringPrec( startPos.Y, 2 ) + ", Z = " + FloatToStringPrec( startPos.Z, 2 ) + ", W = 1}; "
 		+ "local b = {X = " + FloatToStringPrec( endPos.X, 2 ) + ", Y = " + FloatToStringPrec( endPos.Y, 2 ) + ", Z = " + FloatToStringPrec( endPos.Z, 2 ) + ", W = 1}; "
 		+ "local ok, w = pcall(function() return w3.world.walk(a, b) end); "
-		+ "if not ok or not w then return 'unknown' end; "
-		+ "return (w.ok and w.reached) and 'yes' or 'no'" );
-	return reply == "yes";
+		+ "if not ok then return 'unknown: ' .. tostring(w) end; "
+		+ "if not w then return 'unknown: no answer' end; "
+		+ "if w.ok then return 'yes' end; "
+		+ "return 'no: ' .. tostring(w.why or 'no reason given')" );
 }
 
 // Strip characters that would break the one-line log format.
@@ -147,6 +147,16 @@ statemachine class CNeuroProbe
 	public var talkName : string;			// talk by name: who to look for at the end of this walk
 	public var lastDurCheck : float;		// worn-gear check, every 2 min out of combat
 	public var lastSave, lastSaveHint : float;	// wall clock
+	public var lastAutoSave : float;
+	public var popupShown : bool;				// the message box on screen was announced
+	public var popupTold : int;
+	public var deathPos : Vector;				// deaths counted per place (any cause)
+	public var deathAt : float;
+	public var placeDeaths : int;
+	public var hardHitters : array< CActor >;	// enemies that took 40%+ of Geralt's health in one blow
+	public var objText : string;				// the tracked objective, and since when it hasn't changed
+	public var objSince : float;
+	public var lastStuckHint : float;
 	public var boardTarget : W3NoticeBoard;	// open this board when the walk ends
 	public var clueTarget : CGameplayEntity;	// examine this clue when the walk ends
 	public var trailOn : bool;			// neuro_follow_trail: keep going clue to clue
@@ -237,6 +247,8 @@ statemachine class CNeuroProbe
 	public function OnPlayerSpawned()
 	{
 		known.Clear();
+		hardHitters.Clear();
+		popupShown = false;
 		fightTarget = NULL;
 		sweepOn = false;
 		sweepDone.Clear();
@@ -1564,6 +1576,8 @@ statemachine class CNeuroProbe
 			if( IsFlyingActor( actors[i] ) )
 				line += " [Flying]";
 			line += EffectsText( actors[i] );
+			if( hardHitters.Contains( actors[i] ) )
+				line += " [Hits hard]";
 			if( EntryForName( NPClean( actors[i].GetDisplayName() ) ) )
 				line += " [Bestiary]";
 			if( actors[i] == windupNpc )
@@ -2702,6 +2716,7 @@ statemachine class CNeuroProbe
 		s += ",deck=" + NPBool( deck );
 		s += ",book=" + NPBool( book );
 		s += ",tutorial=" + NPBool( TutorialOpen() );
+		s += ",popup=" + PopupState();
 		s += ",menu=" + menu;
 		s += ",task=" + NameToString( GetCurrentStateName() );
 		if( GetCurrentStateName() == 'NeuroProbe_Fight' )
@@ -2853,6 +2868,8 @@ statemachine class CNeuroProbe
 		{
 			QuestTick();
 			DurabilityTick();
+			if( WallNow() - MaxF( lastSave, lastAutoSave ) > 180.0 )
+				AutoSaveTick();
 		}
 		if( GetCurrentStateName() == 'NeuroProbe_Walk' )
 			ScoutTick();
@@ -4066,6 +4083,196 @@ statemachine class CNeuroProbe
 		theGame.SaveGame( SGT_QuickSave, -1 );
 		lastSave = WallNow();
 		Notify( "Game saved (quick save)" );
+	}
+
+	// Every 3 min, a quick save while nothing is going on (no fight, scene, menu, swim or damage over
+	// time, HP over 30 %): a death then costs minutes, not the session (the first LLM session lost its
+	// loot and gear to bees). Quiet: only the script log hears about it.
+	public function AutoSaveTick()
+	{
+		if( threatPending || !thePlayer.IsAlive() || theGame.IsDialogOrCutscenePlaying() || CurrentMenu() || GetLootPopup()
+			|| thePlayer.IsSwimming() || thePlayer.IsDiving() || thePlayer.GetStatPercents( BCS_Vitality ) < 0.3
+			|| PassiveHurt() != "" || theGame.AreSavesLocked() )
+			return;
+		theGame.SaveGame( SGT_QuickSave, -1 );
+		lastAutoSave = WallNow();
+		NPLog( "autosave", "quick save" );
+	}
+
+	// ------------------------------------------------------------- message boxes
+	// The game's yes/no and ok/cancel boxes (the Gwent tutorial question, confirmations...): until
+	// someone answers, nothing else can happen. Neuro gets the text and options and picks one.
+
+	public function MessageBox() : W3MessagePopupData
+	{
+		var popup : CR4MessagePopup;
+		var d : W3MessagePopupData;
+
+		popup = (CR4MessagePopup)theGame.GetGuiManager().GetPopup( 'MessagePopup' );
+		if( !popup )
+			return NULL;
+		d = popup.GetCurrentMessageData();
+		if( !d || d.actionsList.Size() == 0 )
+			return NULL;		// a progress box (saving...) has nothing to answer
+		return d;
+	}
+
+	// The open box's id for the state line, "none" without one.
+	public function PopupState() : string
+	{
+		var d : W3MessagePopupData;
+
+		d = MessageBox();
+		if( !d )
+			return "none";
+		return IntToString( d.messageId );
+	}
+
+	public function MessageBoxText( d : W3MessagePopupData ) : string
+	{
+		var title, msg, t : string;
+		var i : int;
+
+		title = d.titleText;
+		msg = d.messageText;
+		if( d.autoLocalize )
+		{
+			title = GetLocStringByKeyExt( title );
+			msg = GetLocStringByKeyExt( msg );
+		}
+		t = "Message box";
+		if( NPClean( StripTags( title ) ) != "" )
+			t += " '" + NPClean( StripTags( title ) ) + "'";
+		t += ": " + NPClean( StripTags( msg ) ) + "<br>Answer with neuro_popup_choose(n):";
+		for( i = 0; i < d.actionsList.Size(); i += 1 )
+			t += " [" + IntToString( i ) + "] " + NPClean( d.actionsList[i].label );
+		return t;
+	}
+
+	// From MenuTick: tell her once per box.
+	public function PopupTick()
+	{
+		var d : W3MessagePopupData;
+
+		d = MessageBox();
+		if( !d )
+		{
+			popupShown = false;
+			return;
+		}
+		if( popupShown && d.messageId == popupTold )
+			return;
+		popupShown = true;
+		popupTold = d.messageId;
+		Notify( MessageBoxText( d ), true );
+	}
+
+	// Same as clicking the button: the game's own callback, then the box goes away.
+	public function PopupChoose( n : int )
+	{
+		var d : W3MessagePopupData;
+		var gm : CR4GuiManager;
+		var label : string;
+
+		d = MessageBox();
+		if( !d )
+		{
+			Notify( "popup_choose: no message box is open" );
+			return;
+		}
+		if( n < 0 || n >= d.actionsList.Size() )
+		{
+			Notify( "popup_choose: no option " + IntToString( n ) + " (0 to " + IntToString( d.actionsList.Size() - 1 ) + ")" );
+			return;
+		}
+		label = NPClean( d.actionsList[n].label );
+		gm = theGame.GetGuiManager();
+		gm.UserDialogCallback( d.messageId, d.actionsList[n].actionId );
+		gm.HideUserDialog( d.messageId );
+		popupShown = false;
+		Notify( "Answered the message box: " + label );
+	}
+
+	// ------------------------------------------------------------- deaths per place
+
+	// Any death within 40 m of the last one and within 15 min counts towards the same place.
+	public function CountPlaceDeath()
+	{
+		var me : Vector;
+
+		me = thePlayer.GetWorldPosition();
+		if( placeDeaths > 0 && WallNow() - deathAt < 900.0 && VecDistance2D( me, deathPos ) < 40.0 )
+			placeDeaths += 1;
+		else
+			placeDeaths = 1;
+		deathPos = me;
+		deathAt = WallNow();
+	}
+
+	public function PlaceDeathText() : string
+	{
+		var t : string;
+
+		if( placeDeaths < 2 )
+			return "";
+		if( placeDeaths == 2 )
+			t = " Second death at this spot in a few minutes: something here (water, a drop, a hazard or a pack of enemies) keeps killing Geralt. Come at it another way, or leave it for now.";
+		else
+			t = " Death " + IntToString( placeDeaths ) + " at this spot: leave it for now (another quest, neuro_quests). If the checkpoint itself is the trap, neuro_load_older() loads the save before the last one.";
+		if( !IsCiri() && HealSlot() == 0 )
+			t += " No healing potion is ready: brew or buy Swallow, or meditate to refill it, before trying again.";
+		return t;
+	}
+
+	// The save before the newest one (the newest is usually the checkpoint that keeps killing him).
+	public function LoadOlder()
+	{
+		var saves : array< SSavegameInfo >;
+		var root : CR4MenuBase;
+
+		theGame.ListSavedGames( saves );
+		if( saves.Size() < 2 )
+		{
+			Notify( "load_older: there's no older save to load" );
+			return;
+		}
+		// shortcut: takes the list as newest first, the order the game's load menu shows; if a
+		// much older save loads, sort by the display name's date instead
+		root = (CR4MenuBase)theGame.GetGuiManager().GetRootMenu();
+		Notify( "Loading the save before the last one: " + NPClean( theGame.GetDisplayNameForSavedGame( saves[1] ) ) );
+		placeDeaths = 0;
+		theGame.LoadGameInit( saves[1], root && root.GetMenuName() == 'DeathScreenMenu' );
+	}
+
+	// ------------------------------------------------------------- hard hitters
+
+	// From the damage hook: one blow took pct (0..1) of Geralt's health. Warned once per enemy.
+	public function HardHit( a : CActor, pct : float )
+	{
+		if( !a || a == thePlayer || hardHitters.Contains( a ) )
+			return;
+		hardHitters.PushBack( a );
+		Notify( "WARNING: " + Label( a ) + " took " + Pct( pct ) + " of Geralt's health in one blow: don't trade blows with it. Quen absorbs one hit, dodge its wind-ups, keep distance with the crossbow or bombs, or retreat.", false, 'hardhit' );
+	}
+
+	// ------------------------------------------------------------- stalled objective
+
+	// From QuestTick (only when idle, every 150 s at most): the same objective for 15 min.
+	public function StuckTick()
+	{
+		var obj : string;
+
+		obj = ObjectiveText();
+		if( obj != objText )
+		{
+			objText = obj;
+			objSince = WallNow();
+			return;
+		}
+		if( WallNow() - objSince < 900.0 || WallNow() - lastStuckHint < 900.0 )
+			return;
+		lastStuckHint = WallNow();
+		Notify( "Still on '" + obj + "' after 15 minutes. What usually moves a quest on: Witcher Senses near the objective (neuro_senses, then neuro_investigate or neuro_follow_trail), talking to the people there, neuro_follow_quest again, or another quest for now (neuro_quests, neuro_track)." );
 	}
 
 	// After a quest update or a level up: suggest saving, at most every 10 min.
@@ -5306,6 +5513,7 @@ statemachine class CNeuroProbe
 		var secs : float;
 
 		NPGwentTick();
+		PopupTick();
 		PendingRecipeTick();
 		CiriSwitchTick();
 		HorseTick();
@@ -5840,6 +6048,7 @@ statemachine class CNeuroProbe
 				Notify( "Nothing tracked." + label + ". neuro_quests() lists main and side quests" );
 			return;
 		}
+		StuckTick();
 		d = VecDistance2D( thePlayer.GetWorldPosition(), pos );
 		if( lastQuestDist > 0 && d > lastQuestDist - 25.0 && d > 15.0 )
 			Notify( "Reminder: " + ObjectiveText() + ". " + FloatToStringPrec( d, 0 ) + " m " + Compass( pos ) + ". neuro_follow_quest() goes there." + SideHint() + ". neuro_quests() lists side quests and contracts too: the main story can wait" );
@@ -6582,6 +6791,7 @@ statemachine class CNeuroProbe
 		if( defeatNoted )
 			return;
 		defeatNoted = true;
+		CountPlaceDeath();
 		defeatNames.Clear();
 		a = (CActor)killer;
 		if( a && a != thePlayer )
@@ -6599,7 +6809,7 @@ statemachine class CNeuroProbe
 		StopAll( false );
 		if( defeatNames.Size() == 0 )
 		{
-			Notify( "Geralt died (no enemy around: a fall, drowning or the surroundings). The game continues from the last checkpoint in 20 s, or now with neuro_continue()" );
+			Notify( "Geralt died (no enemy around: a fall, drowning or the surroundings)." + PlaceDeathText() + " The game continues from the last checkpoint in 20 s, or now with neuro_continue()" );
 			return;
 		}
 		if( defeatNames[0] == lastDefeatKey && Now() - lastDefeatTime < 1800.0 )
@@ -6609,7 +6819,7 @@ statemachine class CNeuroProbe
 		lastDefeatKey = defeatNames[0];
 		lastDefeatTime = Now();
 		defeatNudge = true;
-		Notify( "Geralt was defeated by " + DefeatList() + ". " + DefeatAdvice() + " The game continues from the last checkpoint in 20 s, or now with neuro_continue()" );
+		Notify( "Geralt was defeated by " + DefeatList() + ". " + DefeatAdvice() + PlaceDeathText() + " The game continues from the last checkpoint in 20 s, or now with neuro_continue()" );
 	}
 
 	// Neuro did something: normal time again.
@@ -8366,6 +8576,8 @@ state NeuroProbe_Walk in CNeuroProbe
 		var mode, attempt : int;
 		var ok, planned, guided, stepped : bool;
 		var spot, me, end : Vector;
+		var direct : bool;
+		var check : string;
 
 		// short and clear outdoors: just walk it. The guide costs ~5 s to start and the planner steps
 		// carefully; Follow still has whiskers and snag recovery, and a failure falls through below
@@ -8373,10 +8585,21 @@ state NeuroProbe_Walk in CNeuroProbe
 		end = parent.SnapToWalkable( goal );
 		if( VecDistance2D( end, goal ) > 1.0 )
 			end = goal;
-		if( !thePlayer.IsSwimming() && VecDistance2D( me, goal ) < 30.0 && AbsF( end.Z - me.Z ) < 3.0
+		direct = !thePlayer.IsSwimming() && VecDistance2D( me, goal ) < 30.0 && AbsF( end.Z - me.Z ) < 3.0
 			&& !thePlayer.IsInInterior() && !UnderRoof( me )
-			&& theGame.GetWorld().NavigationLineTest( me, end, 0.4 ) && !WallBetween( me, end ) && !NearStuckLine( me, end )
-			&& NPTW3SEDirectWalkable( me, end ) )
+			&& theGame.GetWorld().NavigationLineTest( me, end, 0.4 ) && !WallBetween( me, end ) && !NearStuckLine( me, end );
+		if( direct )
+		{
+			// the last check (a Lua call), only once the cheap ones passed; the reason goes to the
+			// script log so a too-strict check or a broken query shows up there
+			check = NPTW3SEWalkCheck( me, end );
+			if( check != "yes" )
+			{
+				direct = false;
+				parent.NPLog( "direct_walk_skipped", NPClean( parent.walkLabel ) + ": " + check );
+			}
+		}
+		if( direct )
 		{
 			path.PushBack( end );
 			parent.routeSource = "direct";
@@ -9612,6 +9835,18 @@ exec function neuro_help( optional topic : name )
 exec function neuro_more()
 {
 	NeuroProbe().Notify( NeuroProbe().MoreText() );
+}
+
+// Pick option n of the game's message box (numbers from its announcement).
+exec function neuro_popup_choose( n : int )
+{
+	NeuroProbe().PopupChoose( n );
+}
+
+// After dying again and again at the same spot: load the save before the last one.
+exec function neuro_load_older()
+{
+	NeuroProbe().LoadOlder();
 }
 
 exec function neuro_save()

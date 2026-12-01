@@ -181,7 +181,8 @@ class Game:
 # ------------------------------------------------------------------ actions
 # name: (situations, description, enums, flags)  flags: g = Geralt only, c = Ciri only
 # Situations: E exploring, C combat, T time held for a threat, D dialogue choices, L loot window,
-# S shop, ST stash, G Gwent match, K Gwent deck screen, M other menu, X dead, B letter, U tutorial.
+# S shop, ST stash, G Gwent match, K Gwent deck screen, M other menu, X dead, B letter, U tutorial,
+# P a game message box waiting for an answer.
 SIGNS = ["igni", "aard", "quen", "yrden", "axii"]
 DIRS = ["left", "right", "forward", "back"]
 STYLES = ["auto", "direct", "road", "explore"]
@@ -312,6 +313,8 @@ ACTIONS = {
     "gwent_start": ("K", "Start the match with this deck.", {}, ""),
     # other
     "continue": ("X", "Load the last checkpoint after dying.", {}, ""),
+    "load_older": ("X", "Load the save before the last one, when Geralt keeps dying at the same spot.", {}, ""),
+    "popup_choose": ("P", "Answer the game's message box: option n from its list.", {}, ""),
     "tutorial_continue": ("U", "Close the tutorial message.", {}, ""),
 }
 FORCE_LOUD = ("Time is held", "Timed choice", "was defeated", "Geralt died", "Ciri died", "Level up",
@@ -410,6 +413,8 @@ def situation(st):
         return ""
     if st.get("alive") == "false":
         return "X"
+    if st.get("popup", "none") not in ("none", ""):
+        return "P"          # a message box blocks everything until it's answered
     if st.get("choices") == "true":
         return "D"
     if st.get("scene") == "true":
@@ -458,6 +463,7 @@ class Bridge:
         self.low_hp_stage = ""
         self.low_hp_diagnostic_stage = ""
         self.swarm_stage = ""
+        self.popup_seen = ""
         self.last_hp, self.hp_drop_at = None, 0.0     # for "is something still hurting him"
         self.last_action = time.time()
         self.prev = {}
@@ -611,8 +617,16 @@ class Bridge:
         if st.get("swarm") != "true":
             self.swarm_stage = ""
 
+        popup = st.get("popup", "none")
+        if popup in ("none", ""):
+            self.popup_seen = ""
         if emergency_forced:
             pass
+        elif popup not in ("none", "") and popup != self.popup_seen:
+            if await self.force("A game message box is waiting for an answer.",
+                                "Answer it with popup_choose (the options are in the message box text).",
+                                ["popup_choose"], "high", text):
+                self.popup_seen = popup
         elif st.get("swarm") == "true":
             sit = situation(st)
             if sit == "L":
@@ -695,7 +709,7 @@ class Bridge:
         while True:
             await asyncio.sleep(0.25)
             st = self.state
-            menu_open = (st.get("menu", "none") != "none" or
+            menu_open = (st.get("menu", "none") != "none" or st.get("popup", "none") not in ("none", "") or
                          any(st.get(k) == "true" for k in ("choices", "loot", "shop", "stash",
                                                             "gwent", "deck", "book", "tutorial")))
             if not self.game.up or not menu_open:
@@ -958,6 +972,17 @@ def selftest():
         forced = b.ws.messages[-1]
         assert forced["data"]["action_names"] == ["close_loot"]
         assert forced["data"]["priority"] == "critical"
+
+        b5 = Bridge(cat)
+        b5.ws = CaptureWS()
+        box = dict(state, hp="0.9", loot="false", popup="12")
+        b5.registered = wanted(cat, box)
+        assert b5.registered == {"popup_choose"}, b5.registered
+        await b5.on_state(box, [])
+        assert b5.ws.messages[-1]["data"]["action_names"] == ["popup_choose"]
+        n = len(b5.ws.messages)
+        await b5.on_state(box, [])
+        assert len(b5.ws.messages) == n          # same box: no second force
 
     asyncio.run(emergency_tests())
     print("selftest ok:", len(cat), "actions")
