@@ -30,14 +30,96 @@ SCRIPTS = os.environ.get("NEURO_PROBE_SCRIPTS",
                          os.path.join(HERE, "..", "mods", "modNeuroProbe", "content", "scripts", "local"))
 
 
+def repeat_note(last, key, msg):
+    """(new last, note): the note when the same call got the same answer as the time before. A test
+    model tried to eat its steel sword 5 times in a row, refused the same way each time."""
+    n = last[2] + 1 if last and last[0] == key and last[1] == msg else 1
+    note = ("\n(The same %s gave the same answer %d times in a row: try something different.)" % (key[0], n)
+            if n >= 2 else "")
+    return (key, msg, n), note
+
+
 def blen(s):
     """Length as the game counts it: its StrLen/StrMid work in UTF-8 bytes ("Sile" with an accent is 5),
-    so a notification with an accented name never looked complete when counted in characters."""
-    return len(s.encode("utf-8"))
+    so a notification with an accented name never looked complete when counted in characters. Replies are
+    decoded with surrogateescape, so a chunk cut inside a letter keeps its raw bytes."""
+    return len(s.encode("utf-8", "surrogateescape"))
+
+
+def unescape(s):
+    """Text with raw bytes (surrogateescape) back to proper text, once the pieces are joined."""
+    return s.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
 
 
 def log(*a):
+    a = [unescape(x) if isinstance(x, str) else x for x in a]
     print(time.strftime("%H:%M:%S"), *a, flush=True)
+    journal("log", msg=" ".join(str(x) for x in a))
+
+
+# ------------------------------------------------------------------ session journal
+# One JSON line per event in logs/bridge_<time>.jsonl: what the game told Neuro, what she did and got
+# back (command, reply, time taken), forces, key presses, state changes and the mod's debug lines
+# (routes, guide, snags, hits, autosaves). "wall" is the clock time, to line it up with llm_neuro's log.
+JOURNAL = None          # opened by main; the self-test runs without one
+SHOT_DIR = None
+SHOTS = os.environ.get("NEURO_SHOTS", "1") != "0"
+last_shot = 0.0
+
+
+def journal(kind, **kw):
+    if JOURNAL:
+        JOURNAL.write(json.dumps({"wall": round(time.time(), 2), "type": kind, **kw}, ensure_ascii=False) + "\n")
+        JOURNAL.flush()
+
+
+def screenshot(reason):
+    """The game window as a small JPEG in logs/shots, at most one every 15 s, and only while the game is
+    in front, so nothing else on the screen is ever captured. Shows afterwards where Geralt got stuck or
+    died. NEURO_SHOTS=0 turns it off."""
+    global last_shot
+    if not JOURNAL or not SHOT_DIR or not SHOTS or os.name != "nt" or time.time() - last_shot < 15:
+        return
+    if not game_in_front():
+        return
+    last_shot = time.time()
+    try:
+        import ctypes, ctypes.wintypes
+        from PIL import ImageGrab
+        user32 = ctypes.windll.user32
+        user32.SetProcessDPIAware()             # window coordinates in real pixels, as the grab uses
+        r = ctypes.wintypes.RECT()
+        user32.GetWindowRect(user32.GetForegroundWindow(), ctypes.byref(r))
+        img = ImageGrab.grab(bbox=(r.left, r.top, r.right, r.bottom), all_screens=True)
+        img.thumbnail((960, 960))
+        name = time.strftime("%H%M%S_") + re.sub(r"\W+", "_", reason)[:40] + ".jpg"
+        img.convert("RGB").save(os.path.join(SHOT_DIR, name), quality=70)
+        journal("shot", file=name, reason=reason)
+    except Exception as e:
+        journal("shot_failed", reason=reason, error=str(e))
+
+
+def shot_reason(message):
+    """What about this message is worth a screenshot, or ''."""
+    low = message.lower()
+    if "geralt died" in low or "was defeated" in low:
+        return "death"
+    if "ended: ok=false" in low or "no route to" in low or "couldn't reach" in low or "got stuck" in low:
+        return "walk_failed"
+    if low.startswith("warning"):
+        return "warning"
+    return ""
+
+
+# Orders that send Geralt somewhere. While he walks, a different one needs saying twice within 20 s:
+# a test model re-targeted every 7 s (four clues in a row), and the guide needs ~5 s to set off, so
+# Geralt never arrived anywhere. Emergency moves (retreat, escape_hazard, unstuck) aren't held.
+TRAVEL = {"walk_to", "walk_name", "walk_ahead", "go", "explore", "loot", "loot_sweep", "talk", "talk_name",
+          "follow_quest", "fast_travel", "board", "investigate", "follow_trail", "stash_open", "use", "resume_walk"}
+CHANGE_SECS = 20.0
+
+STATE_KEYS = ("alive", "player", "combat", "threat", "scene", "choices", "loot", "shop", "stash", "gwent",
+              "deck", "book", "tutorial", "menu", "popup", "swarm", "task", "stance", "skillpts", "mutslot", "canbrew")
 
 
 # Levers, doors and quest objects only react to the real interact key (native code), so the mod
@@ -45,9 +127,24 @@ def log(*a):
 INTERACT_SCAN = int(os.environ.get("W3_INTERACT_SCAN", "0x12"), 16)
 
 
+def game_in_front():
+    """keybd_event types into whatever window is in front: an alt-tabbed Enter would send a Discord
+    message or run a terminal command. The game's window title starts with "The Witcher 3"."""
+    import ctypes
+    user32 = ctypes.windll.user32
+    buf = ctypes.create_unicode_buffer(256)
+    user32.GetWindowTextW(user32.GetForegroundWindow(), buf, 256)
+    return buf.value.startswith("The Witcher 3")
+
+
 async def press_key(scan, hold=0.08):
     if os.name != "nt":
         return
+    if not game_in_front():
+        log("key press skipped: the game window isn't in front (scan code 0x%02x)" % scan)
+        journal("key", scan="0x%02x" % scan, sent=False)
+        return
+    journal("key", scan="0x%02x" % scan, sent=True)
     import ctypes
     down, up = 0x0008, 0x0008 | 0x0002     # KEYEVENTF_SCANCODE, + KEYEVENTF_KEYUP
     ctypes.windll.user32.keybd_event(0, scan, down, 0)
@@ -89,7 +186,7 @@ def parse_items(body):
             out.append(struct.unpack(">q", body[i:i + 8])[0]); i += 8
         elif tag == b"\xAC\x08":
             n = struct.unpack(">h", body[i + 2:i + 4])[0]; i += 4
-            out.append(body[i:i + n].decode("utf-8", "replace")); i += n
+            out.append(body[i:i + n].decode("utf-8", "surrogateescape")); i += n
         elif tag == b"\x9C\x16":
             n = struct.unpack(">h", body[i + 2:i + 4])[0]; i += 4
             out.append(body[i:i + 2 * n].decode("utf-16-be", "replace")); i += 2 * n
@@ -260,7 +357,7 @@ ACTIONS = {
     # combat
     "combat": ("CT", "Your HP, stamina, weapon and every enemy with ids.", {}, ""),
     "threat": ("T", "Answer the held-time prompt: 1 fight, 2 run away, 3 ignore them.", {}, ""),
-    "attack": ("CT", "Attack enemy id until it dies (heavy for heavy attacks).", {}, ""),
+    "attack": ("CT", "Attack enemy id until it dies (heavy for heavy attacks). Someone who isn't hostile needs force=true.", {}, ""),
     "stance": ("ECT", "How Geralt fights from now on: aggressive (presses the attack), defensive (light attacks, steps aside when an attack comes) or signs (keeps distance, casts the equipped sign whenever stamina allows). Optional sign: aggressive/defensive also cast that sign whenever stamina allows (without one you get a 'stamina full' note and cast yourself). You still pick targets and potions.", {"style": STANCES, "sign": SIGNS}, "g"),
     "auto_next": ("C", "After a kill, attack the next enemy automatically (true/false).", {}, ""),
     "dodge": ("CT", "Quick dodge left, right, forward or back.", {"dir": DIRS}, ""),
@@ -362,6 +459,15 @@ def build_catalog(sigs):
     return cat
 
 
+def caption(msg):
+    """The first line of an action's result, as chat sees it on screen ('' for a list or a bare 'Done.').
+    Cleaned like a string argument: the console drops quotes and brackets, and a ' breaks the command."""
+    line = msg.replace("<br>", "\n").split("\n")[0].strip()
+    line = re.sub(r"[\"'()\\]", "", line)[:100].strip()
+    # a list line ("82: Vesemir ...", "[3] Swallow") is some other notification that came in the same poll
+    return "" if not line or line.endswith(":") or line == "Done." or re.match(r"\[?\d+[\]:]", line) else line
+
+
 def command(entry, name, data):
     """Neuro's JSON arguments -> 'neuro_x(1, igni)'. Raises ValueError with a message for Neuro."""
     args, given = [], []
@@ -432,6 +538,14 @@ def situation(st):
     return "E"
 
 
+# Offered only when they have something to do, from the mod's state line: skills while skill points are
+# free, mutagens while an open slot could take a spare mutagen, alchemy while something can be brewed.
+# A state without the field (an older mod) leaves them on.
+GATED = {"skills": "skillpts", "skill_info": "skillpts", "learn": "skillpts", "slot_skill": "skillpts",
+         "mutagens": "mutslot", "slot_mutagen": "mutslot", "remove_mutagen": "mutslot",
+         "alchemy": "canbrew", "brew": "canbrew"}
+
+
 def wanted(cat, st):
     sit = situation(st)
     if not sit:
@@ -443,6 +557,8 @@ def wanted(cat, st):
         if sit not in sits:
             continue
         if ("g" in e["flags"] and ciri) or ("c" in e["flags"] and not ciri):
+            continue
+        if n in GATED and st.get(GATED[n]) == "0":
             continue
         out.add(n)
     return out
@@ -458,20 +574,26 @@ class Bridge:
         self.last_seq = 0
         self.state = {}
         self.registered = set()
-        self.force_names = set()        # the action force waiting for an answer
-        self.force_priority = 0
-        self.low_hp_stage = ""
-        self.low_hp_diagnostic_stage = ""
-        self.swarm_stage = ""
-        self.popup_seen = ""
-        self.last_hp, self.hp_drop_at = None, 0.0     # for "is something still hurting him"
+        self.reset_forces()
         self.last_action = time.time()
         self.prev = {}
         self.part_seq, self.part = 0, ""    # a long notification arriving in chunks
+        self.dbg = []                       # the mod's debug lines from the last poll, for the journal
+        self.trip = None                    # (name, args) of the last travel order
+        self.change = None                  # (name and args, time) of a held change of course
+        self.jprev, self.jpos_at = {}, 0.0  # last journaled state, and when position was last written
         self.turn = asyncio.Lock()          # a command and the polls that collect its output
         self.reloaded = 0.0
         self.menu_tick_error_at = 0.0
         self.neuro_generation = 0
+
+    def reset_forces(self):
+        """Pending force and what each forcing rule last did: at start-up and on every reconnect."""
+        self.force_names = set()        # the action force waiting for an answer
+        self.force_priority = 0
+        self.low_hp_stage = self.low_hp_diagnostic_stage = self.swarm_stage = self.popup_seen = ""
+        self.last_call = None           # (name and command, answer, times in a row)
+        self.last_hp, self.hp_drop_at = None, 0.0     # for "is something still hurting him"
 
     # -- game side
     def notes(self, reply):
@@ -493,8 +615,10 @@ class Bridge:
                     self.part_seq, self.part = seq, ""
                 self.part += parts[6]
                 if blen(self.part) >= total:
-                    new.append(clean(self.part))
+                    new.append(clean(unescape(self.part)))
                     self.last_seq, self.part_seq, self.part = seq, 0, ""
+            elif len(parts) >= 5 and parts[2] == "dbg":
+                self.dbg.append("|".join(parts[3:]))
             elif len(parts) >= 4 and parts[2] == "state":
                 state = dict(kv.split("=", 1) for kv in "|".join(parts[3:]).split(",") if "=" in kv)
         more = bool(state) and int(state.get("out", "0") or 0) > len(new)
@@ -518,11 +642,16 @@ class Bridge:
                     await self.game.reload()
                 break
             new, s, more = self.notes(reply)
+            for d in self.dbg:
+                journal("dbg", line=d)
+            self.dbg.clear()
             if s and s.get("seq", "").isdigit() and int(s["seq"]) < self.last_seq:
                 log("probe restarted (seq %s < %d): numbering from 0" % (s["seq"], self.last_seq))
                 self.last_seq, self.part_seq, self.part = 0, 0, ""
                 continue
             got += new
+            if s and not s.get("press") and st and st.get("press"):
+                s = dict(s, press=st["press"])
             st = s or st
             if not more:
                 break
@@ -536,7 +665,27 @@ class Bridge:
         if st:
             await self.on_state(st, new)
 
+    def journal_state(self, st):
+        """The state fields that changed since the last line (and where Geralt is, every 30 s anyway)."""
+        snap = {k: st.get(k) for k in STATE_KEYS}
+        snap["sit"] = situation(st)
+        try:
+            snap["hp"] = round(float(st.get("hp", "")) * 20) / 20      # steps of 5 %
+        except ValueError:
+            snap["hp"] = None
+        changed = {k: v for k, v in snap.items() if self.jprev.get(k) != v}
+        if changed or time.time() - self.jpos_at > 30:
+            self.jpos_at = time.time()
+            journal("state", pos=st.get("pos"), goal=st.get("goal"), route=st.get("route"), **changed)
+        self.jprev = snap
+
     async def on_state(self, st, new):
+        self.journal_state(st)
+        for m in new:
+            why = shot_reason(m)
+            if why:
+                await asyncio.to_thread(screenshot, why)
+                break
         want = wanted(self.cat, st)
         gone, add = self.registered - want, want - self.registered
         if gone:
@@ -667,7 +816,8 @@ class Bridge:
         elif st.get("tutorial") == "true" and prev.get("tutorial") != "true":
             await self.force("A tutorial explains a game mechanic.", "Read it, then tutorial_continue.",
                              ["tutorial_continue"], "low", text)
-        elif situation(st) == "E" and time.time() - self.last_action > IDLE_FORCE_SECS:
+        elif (situation(st) == "E" and st.get("task") == "NeuroProbe_Idle"
+              and time.time() - self.last_action > IDLE_FORCE_SECS):
             self.last_action = time.time()
             await self.force("You are exploring and haven't done anything for a while.",
                              "What next? A main or side quest, a contract from a notice board, an unexplored "
@@ -689,10 +839,7 @@ class Bridge:
                     # start from now: the probe's backlog is old news to Neuro
                     self.last_seq, self.part_seq, self.part = 0, 0, ""
                     self.state = {}
-                    self.low_hp_stage = ""
-                    self.low_hp_diagnostic_stage = ""
-                    self.swarm_stage = ""
-                    self.last_hp, self.hp_drop_at = None, 0.0
+                    self.reset_forces()
                     _, st, _ = self.notes(await self.game.exec("neuro_poll(0, 0)"))
                     if st and st.get("seq", "").isdigit():
                         self.last_seq, self.part_seq, self.part = int(st["seq"]), 0, ""
@@ -740,6 +887,7 @@ class Bridge:
 
     async def context(self, message, silent=True):
         log("context%s: %s" % ("" if silent else " (loud)", message[:160].replace("\n", " / ")))
+        journal("context", message=message, silent=silent)
         await self.send("context", {"message": message, "silent": silent})
 
     async def force(self, state, query, names, priority, ctx):
@@ -750,6 +898,9 @@ class Bridge:
         self.force_names = set(names)
         self.force_priority = rank
         log("force", names, priority)
+        journal("force", names=names, priority=priority, query=query)
+        if priority == "critical":
+            await asyncio.to_thread(screenshot, "force_" + names[0])
         data = {"query": query, "action_names": names, "priority": priority, "ephemeral_context": False}
         data["state"] = (state + "\n" + ctx).strip()
         await self.send("actions/force", data)
@@ -777,9 +928,22 @@ class Bridge:
             if not isinstance(args, dict):
                 raise ValueError("arguments must be an object")
             cmd = command(self.cat[name], name, args)
-        except (ValueError, TypeError) as e:
+        except (ValueError, TypeError, OverflowError) as e:
             return await self.result(aid, False, "%s: %s" % (name, e))
+        if name in TRAVEL:
+            key = (name, json.dumps(args, sort_keys=True))
+            if self.state.get("task") == "NeuroProbe_Walk" and key != self.trip and not (
+                    self.change and self.change[0] == key and time.time() - self.change[1] < CHANGE_SECS):
+                self.change = (key, time.time())
+                last = "%s %s" % self.trip if self.trip else "a walk"
+                journal("travel_held", name=name, args=args, trip=last, goal=self.state.get("goal"))
+                return await self.result(aid, True, "%s: not while Geralt is still on the way (last order: %s, %s m left). "
+                                         "Send the same %s again within %d s to change course, or stop first."
+                                         % (name, last, self.state.get("goal", "?"), name, CHANGE_SECS))
+            self.change = None
+            self.trip = key
         log("action", name, "->", cmd)
+        t0 = time.time()
         async with self.turn:
             if generation is not None and generation != self.neuro_generation:
                 return
@@ -792,12 +956,20 @@ class Bridge:
         if reply.startswith(EXEC_FAIL):
             return await self.result(aid, False, "The game refused the command (its scripts may be broken).")
         # success means "the game ran it"; refusals come back as text, so a force isn't retried in a loop
-        await self.result(aid, True, "\n".join(new) or "Done.")
+        journal("action", id=aid, name=name, args=args, cmd=cmd, ms=round((time.time() - t0) * 1000))
+        msg = "\n".join(new) or "Done."
+        self.last_call, note = repeat_note(self.last_call, (name, cmd), msg)
+        await self.result(aid, True, msg + note)
+        cap = caption(msg)
+        if cap:
+            async with self.turn:
+                await self.game.exec('neuro_caption("%s")' % cap)
         if st:
             await self.on_state(st, new)
 
     async def result(self, aid, ok, message):
         log("result", "ok" if ok else "FAIL", message[:160].replace("\n", " / "))
+        journal("result", id=aid, ok=ok, message=message)
         await self.send("action/result", {"id": aid, "success": ok, "message": message})
 
     async def neuro_loop(self):
@@ -826,12 +998,8 @@ class Bridge:
                     retry = 1.0
                     log("connected to Neuro at", WS_URL)
                     await self.send("startup")
-                    self.registered, self.prev, self.force_names = set(), {}, set()
-                    self.force_priority = 0
-                    self.low_hp_stage = ""
-                    self.low_hp_diagnostic_stage = ""
-                    self.swarm_stage = ""
-                    self.last_hp, self.hp_drop_at = None, 0.0
+                    self.registered, self.prev = set(), {}
+                    self.reset_forces()
                     await self.context("Neuro plays The Witcher 3 as Geralt of Rivia. Notifications describe what "
                                        "happens; actions do things. Numbers in lists are ids for actions. It's an "
                                        "open world: side quests, monster contracts, treasure, horse rides and Gwent "
@@ -985,6 +1153,58 @@ def selftest():
         assert len(b5.ws.messages) == n          # same box: no second force
 
     asyncio.run(emergency_tests())
+    global JOURNAL
+    import io
+    d = Bridge(cat)
+    d.notes("NEURO|5|dbg|4.5|snag|wp=3;why=wall|x")
+    assert d.dbg == ["4.5|snag|wp=3;why=wall|x"], d.dbg
+    JOURNAL = io.StringIO()
+    d.journal_state({"alive": "true", "hp": "0.81", "task": "NeuroProbe_Walk", "pos": "1 2 3"})
+    d.journal_state({"alive": "true", "hp": "0.79", "task": "NeuroProbe_Walk", "pos": "1 2 3"})   # same 5 % step
+    d.journal_state({"alive": "true", "hp": "0.5", "task": "NeuroProbe_Walk", "pos": "9 9 3"})
+    lines = [json.loads(x) for x in JOURNAL.getvalue().splitlines()]
+    JOURNAL = None
+    assert len(lines) == 2 and lines[1]["hp"] == 0.5 and "task" not in lines[1], lines
+    assert shot_reason("Walk to Elsa ended: ok=false, reason=blocked") == "walk_failed"
+
+    async def travel_tests():
+        t = Bridge(cat)
+        t.ws = CaptureWS()
+        t.registered = set(cat)
+        t.state = {"task": "NeuroProbe_Walk", "goal": "40"}
+        t.trip = ("investigate", '{"id": 0}')
+        await t.on_action({"id": "1", "name": "investigate", "data": '{"id": 2}'})
+        assert "not while" in t.ws.messages[-1]["data"]["message"], t.ws.messages[-1]
+        await t.on_action({"id": "2", "name": "investigate", "data": '{"id": 2}'})      # said twice: goes
+        assert "not while" not in t.ws.messages[-1]["data"]["message"] and t.trip[1] == '{"id": 2}'
+        t.state = {"task": "NeuroProbe_Idle"}
+        await t.on_action({"id": "3", "name": "walk_to", "data": '{"id": 5}'})          # idle: goes at once
+        assert "not while" not in t.ws.messages[-1]["data"]["message"]
+    asyncio.run(travel_tests())
+    assert shot_reason("Geralt hit by Wolf, HP 80%") == ""
+    assert caption("Walking 11 m to Elsa<br>On the way: x") == "Walking 11 m to Elsa"
+    assert caption("Inventory (gear):\n[0] Sword") == "" and caption("Done.") == ""
+    assert caption("82: Vesemir 11m [Working]") == "" and caption("[3] Swallow: can brew") == ""
+    assert caption("Attacking Wolf [126] until it's dead") == "Attacking Wolf [126] until its dead"
+    assert caption('Equipped "Viper" (+12) Geralt\'s') == "Equipped Viper +12 Geralts"
+    explore = {"alive": "true", "player": "geralt"}
+    assert {"skills", "learn", "mutagens", "alchemy", "brew"} <= wanted(cat, explore)        # older mod: all on
+    gated = wanted(cat, dict(explore, skillpts="0", mutslot="0", canbrew="0"))
+    assert not {"skills", "skill_info", "learn", "slot_skill", "mutagens", "slot_mutagen", "remove_mutagen",
+                "alchemy", "brew"} & gated, gated
+    assert "equip" in gated and "drop" in gated
+    assert {"learn", "brew"} <= wanted(cat, dict(explore, skillpts="2", mutslot="0", canbrew="1"))
+    s = Bridge(cat)
+    raw = "S\u00edle".encode("utf-8")                   # 5 bytes, the accented i is two of them
+    cut1, cut2 = raw[:2].decode("utf-8", "surrogateescape"), raw[2:].decode("utf-8", "surrogateescape")
+    assert s.notes("NEURO|1|out|9|0|5|" + cut1)[0] == [] and blen(s.part) == 2
+    assert s.notes("NEURO|1|out|9|2|5|" + cut2)[0] == ["S\u00edle"], s.part
+    last, note = repeat_note(None, ("eat", "neuro_eat(3)"), "eat: not food")
+    assert note == ""
+    last, note = repeat_note(last, ("eat", "neuro_eat(3)"), "eat: not food")
+    assert "2 times" in note, note
+    last, note = repeat_note(last, ("eat", "neuro_eat(4)"), "eat: not food")
+    assert note == ""
     print("selftest ok:", len(cat), "actions")
 
 
@@ -993,6 +1213,10 @@ if __name__ == "__main__":
         selftest()
     else:
         cat = build_catalog(read_signatures(SCRIPTS))
+        SHOT_DIR = os.path.join(HERE, "logs", "shots")
+        os.makedirs(SHOT_DIR, exist_ok=True)
+        JOURNAL = open(os.path.join(HERE, "logs", time.strftime("bridge_%Y%m%d_%H%M%S.jsonl")), "a", encoding="utf-8")
+        journal("start", actions=len(cat), neuro=WS_URL, game="%s:%d" % (W3_HOST, W3_PORT), shots=SHOTS)
         log("%d actions, Neuro at %s, game at %s:%d" % (len(cat), WS_URL, W3_HOST, W3_PORT))
         try:
             asyncio.run(Bridge(cat).run())

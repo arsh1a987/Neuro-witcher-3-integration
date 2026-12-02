@@ -1273,18 +1273,26 @@ function NPGwentTick()
 	}
 	if( p.gwentPendHolder == "confirm" )
 	{
-		if( p.WallNow() - p.gwentPendAt > 8.0 )
+		// the bridge's Enter is skipped while another window is in front: ask once more before giving
+		// up (tries 2 marks the second ask; Neuro herself can't press keys)
+		if( p.WallNow() - p.gwentPendAt > 8.0 && p.gwentPendTries < 2 )
 		{
-			p.Notify( "gwent: " + p.gwentPendText + " is still waiting for its confirm (Enter applies, Esc puts it back)" );
+			p.gwentPendTries = 2;
+			p.gwentPendAt = p.WallNow();
+			p.pressKey = "enter";
+		}
+		else if( p.WallNow() - p.gwentPendAt > 8.0 )
+		{
+			p.Notify( "gwent: " + p.gwentPendText + " is still waiting for its confirm: the Enter press needs the game window in front" );
 			p.gwentPendHolder = "";
 		}
-		else
+		else if( p.gwentPendTries < 1 )
 			p.gwentPendTries = 1;		// so the "Played" message follows once it lands
 		return;
 	}
 	if( p.gwentPendTries >= 30 )
 	{
-		p.Notify( "gwent: " + p.gwentPendText + " got stuck (Esc puts the card back)" );
+		p.Notify( "gwent: " + p.gwentPendText + " didn't land on the board (the game window may need to be in front)" );
 		p.gwentPendHolder = "";
 		return;
 	}
@@ -1298,10 +1306,7 @@ function NPGwentTick()
 				idx = cards[i].slot;
 		}
 	}
-	if( p.gwentPendHolder == "confirm" )
-		holder = NULL;
-	else
-		holder = board.GetMemberFlashObject( p.gwentPendHolder );
+	holder = board.GetMemberFlashObject( p.gwentPendHolder );
 	if( holder )
 	{
 		holder.SetMemberFlashInt( "selectedCardIdx", idx );	// -1: the row itself

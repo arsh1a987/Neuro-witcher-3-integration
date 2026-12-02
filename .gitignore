@@ -2,3 +2,4 @@ __pycache__/
 *.pyc
 neuro_bridge/mock_actions.txt
 neuro_bridge/llm_sessions/
+neuro_bridge/logs/

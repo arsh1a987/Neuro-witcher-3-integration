@@ -72,22 +72,6 @@ public function NeuroIsStash() : bool
 	return _currentState == IMS_Stash;
 }
 
-// Select a recipe on the open menu (list highlight follows the details pane).
-@addMethod(CR4AlchemyMenu)
-public function NeuroSelect( tag : name )
-{
-	currentTag = tag;
-	OnEntrySelected( tag );
-}
-
-
-
-@addMethod(CR4AlchemyMenu)
-public function NeuroCurrentTag() : name
-{
-	return currentTag;
-}
-
 @addMethod(CR4AlchemyMenu)
 public function NeuroRefresh()
 {
@@ -139,7 +123,9 @@ exec function neuro_show( optional what : name )
 	NeuroProbe().ShowMenu( what );
 }
 
-// Skills, mutagens and alchemy open the game's own menus too, so chat sees them.
+// Skills and mutagens open the game's own menu too, so chat sees them. Alchemy doesn't: its list
+// names each recipe's ingredients. The bridge offers these only when they have something to do
+// (GateText): free skill points, an open mutagen slot with a spare mutagen, something to brew.
 exec function neuro_skills()
 {
 	if( NeuroProbe().CiriCant( "Skills" ) )
@@ -163,6 +149,7 @@ exec function neuro_learn( id : int, optional slot : int )
 		return;
 	NeuroProbe().ShowSkill( (ESkill)id );
 	NeuroProbe().Learn( id, slot );
+	NeuroProbe().RefreshGates();
 }
 
 exec function neuro_slot_skill( id : int, slot : int )
@@ -178,7 +165,6 @@ exec function neuro_alchemy( optional which : name )
 {
 	if( NeuroProbe().CiriCant( "Alchemy" ) )
 		return;
-	NeuroProbe().ShowPanel( 'alchemy' );
 	NeuroProbe().Notify( NeuroProbe().AlchemyText( which == 'all' ) );
 }
 
@@ -186,7 +172,6 @@ exec function neuro_brew( id : int )
 {
 	if( NeuroProbe().CiriCant( "Alchemy" ) )
 		return;
-	NeuroProbe().ShowRecipe( id );
 	NeuroProbe().Brew( id );
 }
 
@@ -504,6 +489,7 @@ exec function neuro_slot_mutagen( id : int, slot : int )
 		return;
 	NeuroProbe().ShowPanel( 'skills' );
 	NeuroProbe().SlotMutagen( id, slot );
+	NeuroProbe().RefreshGates();
 }
 
 exec function neuro_remove_mutagen( slot : int )

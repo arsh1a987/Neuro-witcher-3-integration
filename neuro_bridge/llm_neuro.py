@@ -16,6 +16,8 @@ import argparse, asyncio, itertools, json, os, re, sys, time, urllib.request
 HERE = os.path.dirname(os.path.abspath(__file__))
 ap = argparse.ArgumentParser()
 ap.add_argument("--url", default="http://localhost:1235/v1", help="LM Studio's server (this PC serves on 1235)")
+ap.add_argument("--port", type=int, default=8000,
+                help="port this stand-in serves the bridge on; if not 8000, start the bridge with NEURO_SDK_WS_URL=ws://localhost:<port>")
 ap.add_argument("--model", default="", help="model id (default: the first one LM Studio serves)")
 ap.add_argument("--minutes", type=float, default=10.0, help="stop deciding after this long")
 ap.add_argument("--max-actions", type=int, default=40, help="stop deciding after this many actions")
@@ -53,6 +55,22 @@ def outcome(ok, message, name=""):
     return "ok"
 
 
+# While Geralt travels the runner waits instead of asking the model every few seconds (it re-targeted
+# every 7 s and never arrived). Walk messages keep the wait going; an end, a force or 45 s of silence stop it.
+WALK_START = ("Walking ", "Asking the game for the way", "Heading out the door", "Still heading to",
+              "Already on the way", "Riding ")
+WALK_END = (" ended:", "interrupted", "Couldn't get past", "No route to", "not while Geralt")
+
+
+def walking_after(walking, text):
+    """Still travelling after this message? An end wins over a start in the same message."""
+    if any(k in text for k in WALK_END):
+        return False
+    if any(k in text for k in WALK_START):
+        return True
+    return walking
+
+
 def action_lines(actions):
     out = []
     for name in sorted(actions):
@@ -78,6 +96,8 @@ class Session:
         os.makedirs(os.path.join(HERE, "llm_sessions"), exist_ok=True)
         self.path = os.path.join(HERE, "llm_sessions", time.strftime("session_%Y%m%d_%H%M%S.jsonl"))
         self.log_f = open(self.path, "a", encoding="utf-8")
+        # every prompt and raw reply, apart from the main log so that one stays readable
+        self.prompt_f = open(self.path.replace(".jsonl", ".prompts.jsonl"), "a", encoding="utf-8")
         self.actions = {}           # name -> registered action (name, description, schema)
         self.events = []            # recent lines for the prompt
         self.force = None           # pending actions/force data
@@ -87,15 +107,17 @@ class Session:
         self.t0 = time.time()
         self.count = 0
         self.last_result = 0.0
+        self.walking, self.walk_heard = False, 0.0
         self.ws = None
         self.model = args.model
         self.done = False
-        self.log("session", format_version=2, endpoint=args.url,
+        self.log("session", format_version=3, endpoint=args.url,
                  requested_model=args.model or "auto", max_actions=args.max_actions,
                  settle_seconds=args.settle, history_chars=args.history)
 
     def log(self, kind, **kw):
-        kw = {"t": round(time.time() - self.t0, 2), "type": kind, **kw}
+        # wall: clock time, to line this log up with the bridge's journal (logs/bridge_*.jsonl)
+        kw = {"t": round(time.time() - self.t0, 2), "wall": round(time.time(), 2), "type": kind, **kw}
         self.log_f.write(json.dumps(kw, ensure_ascii=False) + "\n")
         self.log_f.flush()
 
@@ -127,6 +149,9 @@ class Session:
         with urllib.request.urlopen(req, timeout=180) as r:
             reply = json.load(r)
         text = reply["choices"][0]["message"]["content"] or ""
+        self.prompt_f.write(json.dumps({"wall": round(time.time(), 2), "model": self.model, "prompt": prompt,
+                                        "reply": text}, ensure_ascii=False) + "\n")
+        self.prompt_f.flush()
         text = re.sub(r"<think>.*?</think>", "", text, flags=re.S).strip()
         if not text:
             raise ValueError("no answer (it spent all its tokens thinking)")
@@ -223,6 +248,7 @@ class Session:
         elif c == "context":
             m = d.get("message", "")
             self.log("context", message=m, silent=d.get("silent", True))
+            self.track_walk(m)
             self.event(m.replace("\n", " / "))
         elif c == "actions/force":
             self.force = d
@@ -233,7 +259,10 @@ class Session:
             name, data, sent = self.pending.pop(aid, ("?", {}, time.time()))
             msg_text = d.get("message", "") or ""
             rating = outcome(d.get("success", False), msg_text, name)
-            if rating in ("refused", "rejected"):
+            self.track_walk(msg_text)
+            if "Send the same" in msg_text:
+                pass        # a held change of course: saying it again is the way through, not a repeat
+            elif rating in ("refused", "rejected"):
                 self.failed_calls[action_key(name, data)] = msg_text
             else:
                 self.failed_calls.pop(action_key(name, data), None)
@@ -249,6 +278,14 @@ class Session:
             print("        -> %s: %s" % (rating, msg_text.replace("\n", " / ")[:160]), flush=True)
             self.last_result = time.time()
 
+    def track_walk(self, text):
+        was = self.walking
+        self.walking = walking_after(self.walking, text)
+        if self.walking:
+            self.walk_heard = time.time()
+        if self.walking != was:
+            self.log("walking", now=self.walking)
+
     async def brain(self):
         while not self.done:
             await asyncio.sleep(0.3)
@@ -258,6 +295,9 @@ class Session:
                 self.done = True
                 break
             # act on a force at once; otherwise let the game's messages settle after the last result
+            # travelling: wait for the walk's end, a force, or 45 s without a walk message
+            if self.walking and not self.force and time.time() - self.walk_heard < 45.0:
+                continue
             if self.force or (self.actions and time.time() - self.last_result > args.settle):
                 await self.decide()
         self.log("end", actions=self.count, minutes=round((time.time() - self.t0) / 60, 1))
@@ -277,12 +317,21 @@ class Session:
 
     async def run(self):
         import websockets
-        async with websockets.serve(self.handler, "localhost", 8000):
-            print("LLM Neuro on ws://localhost:8000, logging to", self.path, flush=True)
+        try:
+            server = await websockets.serve(self.handler, "localhost", args.port)
+        except OSError:
+            sys.exit("Port %d is taken by another program. Use another one, e.g. --port 8001, and start the bridge "
+                     "with NEURO_SDK_WS_URL=ws://localhost:8001" % args.port)
+        async with server:
+            print("LLM Neuro on ws://localhost:%d, logging to %s" % (args.port, self.path), flush=True)
             await self.brain()
 
 
 def selftest():
+    assert walking_after(False, "Walking 11 m to Elsa") is True
+    assert walking_after(True, "Walk to Elsa ended: ok=true, 1.2 m left") is False
+    assert walking_after(True, "Walking 3 m to Elsa / Walk to Elsa ended: ok=true") is False
+    assert walking_after(True, "Geralt hit by Wolf, HP 80%") is True
     assert outcome(False, "x") == "rejected"
     assert outcome(True, "talk: they're gone", "talk_name") == "refused"
     assert outcome(True, "bomb: no living target 3, run neuro_combat first", "bomb") == "refused"

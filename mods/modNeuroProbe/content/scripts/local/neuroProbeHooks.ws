@@ -382,7 +382,26 @@ function UpdateLocomotion()
 		}
 	}
 	probe.CombatTick();
+	probe.CameraTick();
 	wrappedMethod();
+}
+
+// The exploration camera holds its heading while rawPlayerSpeed is 0 (exploration.ws
+// OnGameCameraPostTick), and the game's auto-centre goes by it too; HandleMovement sets it from the
+// real stick only, so during a walk the camera froze on one heading (measured 2026-12-02). While the
+// probe steers, report its stick here as well: the camera then follows the walk like a real player's.
+@wrapMethod(CPlayer)
+function HandleMovement( deltaTime : float )
+{
+	var probe : CNeuroProbe;
+
+	wrappedMethod( deltaTime );
+	probe = theGame.GetNeuroProbe();
+	if( !probe.steerActive || probe.steerSpeed <= 0 )
+		return;
+	rawPlayerSpeed = 0.9 * MinF( probe.steerSpeed, 1.0 );
+	rawPlayerHeading = probe.steerHeading;
+	bLAxisReleased = false;
 }
 
 // Climbing, vaulting and jumps read the raw stick in the exploration input, not the

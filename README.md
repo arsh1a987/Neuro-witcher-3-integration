@@ -50,19 +50,26 @@ A freshly started game sends no script log output until one hot reload. The brid
 3. `python neuro_bridge\neuro_bridge.py` in a second window.
 4. Afterwards, `python neuro_bridge\llm_log_report.py` summarises the newest log in `neuro_bridge\llm_sessions\`.
 
+**Logs for debugging.** The bridge always writes a journal to `neuro_bridge/logs/bridge_<time>.jsonl`: every message sent to Neuro, every action with the console command, reply and time taken, forces, key presses (sent or skipped), state changes (situation, HP, position), and the mod's own debug lines (routes, the guide, snags, hits, autosaves). At deaths, failed walks, warnings and critical forces it saves a screenshot of the game window to `logs/shots` (only when the game is in front; `NEURO_SHOTS=0` turns that off). `llm_neuro.py` adds its own log and a `.prompts.jsonl` file with every prompt and raw reply. All of them carry clock times, and the report lines them up.
+
 Each result is rated **ok** (the game did it), **refused** (the game ran it but said no, e.g. "can't reach") or **rejected** (the bridge couldn't run it). The runner turns the model's reasoning off (`reasoning_effort: none`); with reasoning on, Qwen 3.5 spent its whole token budget thinking and never answered. Its prompt holds no game rules on purpose: those belong in the action descriptions and game messages, which Neuro sees too.
 
 ## How walking works
 
-The engine on 5.02 only plans routes for NPCs, and only when they follow the player. Player move orders go in straight lines, and NPC move-to-point orders are ignored. So walking uses a **hidden guide**:
+The engine on 5.02 only plans routes for NPCs, and only when they follow the player. Player move orders go in straight lines, NPC move-to-point orders are ignored, and the game's own player move AI (`CAIMoveToPoint`, even vanilla `MovePlayerFwd`) doesn't move Geralt outside cutscenes. So walking uses a **hidden guide** as a route query:
 
-1. A hidden, peaceful NPC is placed near the destination and set to follow Geralt. The engine walks it along a real navmesh route to him.
-2. Geralt heads toward it over open ground and joins its footsteps wherever he reaches them.
-3. The footsteps are reversed and trimmed to corners, and Geralt walks them with a virtual stick, so the game's own collision, climbing and doors apply.
+1. A hidden, peaceful NPC is placed near the destination and set to follow Geralt. The engine plans its navmesh route to him.
+2. As soon as it moves, its whole planned path is read at once (`GetPathPointInDistance`, sampled every 0.5 m, sent back as corners only). The guide doesn't have to walk it: a route takes about 0.25 s.
+3. The path is reversed, and Geralt walks it with a virtual stick, so the game's own collision, climbing and doors apply.
 
 Around that:
+- **Three guides:** two helper guides start from the outermost spots around the goal at the same time as the main one, and the first path that reaches Geralt wins. A spot among furniture (behind a bar counter) never gets a path, and trying spots one by one cost up to 12 s.
+- **Warm guides:** the guides are spawned once, a few seconds after each load, so the first walk doesn't wait about 5 s for a new NPC's AI to start.
+- **Stuck on a route:** the engine is asked again from where Geralt stands, twice, before the grid planner takes over.
 - **Leaving buildings:** a guide follows Geralt out of a building but not into one, so from indoors he leaves by the nearest door first.
+- **Other floors:** a person, clue or container keeps its real height, so a walk never settles for the floor above or below it, and "no route" names the level difference.
 - **Long trips:** they go in 110 m hops.
+- **Changing course:** while Geralt walks, an order to go somewhere else has to be sent twice within 20 s (the bridge holds the first one). A test model re-targeted every few seconds and never arrived anywhere.
 - **Arriving:** a walk only counts as arrived with no wall between him and the goal.
 - **Steering:** short rays around him (whiskers) steer him off walls; doors in front are opened ahead of time.
 - **Getting stuck:** he tries, in order, the door, a vault, then a sidestep.
@@ -96,6 +103,16 @@ Walks end with a result Neuro can act on: `ok`, or a reason such as `blocked`, `
 - **Gear:** the inventory and the equip message show how each piece compares with what's worn ("+18 vs worn").
 - **Dialogue:** subtitles aren't sent, since Neuro hears the game's audio. Dialogue choices, books, notices and tutorials are.
 - **Fewer stale messages:** messages that only matter while current (wind-up warnings, the scouting list, the stamina cue) replace an older one still waiting in the queue, so she never reads a backlog of them.
+- **Skills, mutagens and alchemy only when there's something to do:** skill actions are offered while skill points are free, mutagen actions while an open mutagen slot could take a spare mutagen, and alchemy while something can be brewed. Alchemy no longer opens the game's menu: its list names the ingredients each recipe uses. The skill tree still opens so chat sees it.
+
+## What chat sees
+
+- **Camera:** while Geralt explores, the camera turns to where he faces. The game's own auto-centre didn't react to the mod's virtual stick (the camera kept one heading for a whole walk); the mod now reports its stick the way a real one is, and nudges the camera itself. `neuro_camera_follow(false)` in the console turns the nudge off. Recommended game settings: *Auto camera centre* on, exploration camera *Modern* (over the shoulder).
+- **Arriving:** at a clue, notice board, stash, object or loot, the camera turns to it.
+- **Fights:** the camera locks on to the enemy she attacks, and lets go when the fight ends. It's a camera lock only: a full target lock would change how Geralt moves and dodges.
+- **Captions:** her messages no longer pop up on screen. Instead, the first line of each action's result shows as "Neuro: ..." for 5 s.
+- **Dialogue:** her pick stays highlighted for about a second before the line plays.
+- **Where she's going:** a walk of 20 m or more puts a waypoint on its goal (the minimap shows the way) and removes it at the end. It never replaces a waypoint that's already set.
 
 ## Gwent
 
@@ -105,6 +122,6 @@ Deck building, playing cards, decoys, passing, and a `gwent_hint` when she asks 
 
 ## Known limits
 
-- **Pockets:** spots the guide won't enter and the planner can't leave, such as behind a bar counter, aren't handled. Normal walks don't end up there.
-- **Speed:** each leg starts with a short wait while the guide finds the way.
-- **Tested area:** almost all testing so far has been in White Orchard, against one enemy at a time. Cities, boss fights and Ciri sections are untested.
+- **Pockets:** a goal in a pocket of furniture now gets its route from a helper guide outside it, but if Geralt himself stands in one, the planner still has to get him out.
+- **Turning on the spot:** when Geralt turns without walking, the camera stays put, as in the base game.
+- **Tested area:** almost all testing so far has been in White Orchard, against one enemy at a time. Kaer Morhen, cities, boss fights and Ciri sections are barely tested or untested.
