@@ -58,8 +58,9 @@ def outcome(ok, message, name=""):
 # While Geralt travels the runner waits instead of asking the model every few seconds (it re-targeted
 # every 7 s and never arrived). Walk messages keep the wait going; an end, a force or 45 s of silence stop it.
 WALK_START = ("Walking ", "Asking the game for the way", "Heading out the door", "Still heading to",
-              "Already on the way", "Riding ")
-WALK_END = (" ended:", "interrupted", "Couldn't get past", "No route to", "not while Geralt")
+              "Already on the way", "Riding ", "Following ")
+WALK_END = (" ended:", "interrupted", "Couldn't get past", "No route to", "not while Geralt", "Stopped following",
+            "Lost ", "Stuck following", "has stopped here")
 
 
 def walking_after(walking, text):
@@ -245,6 +246,11 @@ class Session:
         elif c == "actions/unregister":
             for n in d.get("action_names", []):
                 self.actions.pop(n, None)
+            # a force whose actions are all gone (a tutorial popup closed before the model answered) is
+            # over: kept, it left nothing to pick and the runner stood still for good
+            if self.force and not set(self.force.get("action_names", [])) & set(self.actions):
+                self.log("force_dropped", actions=self.force.get("action_names", []))
+                self.force = None
         elif c == "context":
             m = d.get("message", "")
             self.log("context", message=m, silent=d.get("silent", True))
@@ -332,6 +338,15 @@ def selftest():
     assert walking_after(True, "Walk to Elsa ended: ok=true, 1.2 m left") is False
     assert walking_after(True, "Walking 3 m to Elsa / Walk to Elsa ended: ok=true") is False
     assert walking_after(True, "Geralt hit by Wolf, HP 80%") is True
+    class Stub:
+        pass
+    s = Stub()
+    s.actions, s.log = {"tutorial_continue": {}, "walk_to": {}}, lambda *a, **k: None
+    s.force = {"action_names": ["tutorial_continue"]}
+    Session.on_message(s, {"command": "actions/unregister", "data": {"action_names": ["walk_to"]}})
+    assert s.force is not None                  # its action is still there
+    Session.on_message(s, {"command": "actions/unregister", "data": {"action_names": ["tutorial_continue"]}})
+    assert s.force is None                      # popup gone before the model answered: force over
     assert outcome(False, "x") == "rejected"
     assert outcome(True, "talk: they're gone", "talk_name") == "refused"
     assert outcome(True, "bomb: no living target 3, run neuro_combat first", "bomb") == "refused"

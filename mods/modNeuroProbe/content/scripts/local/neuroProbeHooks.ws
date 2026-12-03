@@ -448,6 +448,20 @@ function StateCanEnter( curStateName : name ) : bool
 	return thePlayer.IsActionAllowed( EIAB_Climb ) && thePlayer.IsActionAllowed( EIAB_Movement ) && thePlayer.IsActionAllowed( EIAB_Jump );
 }
 
+// At a ladder the mod walked him to (probe.ladderOK, NPTakeLadder), the interact input counts as
+// pressed: the game mounts the ladder exactly as on E, with no key press from outside. Off again once
+// he's on it (there the key means letting go).
+@wrapMethod(CExplorationInput)
+function IsInteractionJustPressed() : bool
+{
+	var b : bool;
+
+	b = wrappedMethod();
+	if( !b && theGame.GetNeuroProbe().ladderOK && NeuroSteering() )
+		return true;
+	return b;
+}
+
 // ---------------------------------------------------------------- riding
 // While Neuro travels mounted, the walk's steering drives Roach: these setters feed the horse's
 // behaviour graph every frame, so swapping their values steers it like the stick would.

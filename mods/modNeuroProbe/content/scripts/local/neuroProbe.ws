@@ -183,12 +183,17 @@ statemachine class CNeuroProbe
 	public var hasPendingSkill : bool;
 	public var gateAt : float;			// GateText: when it was last worked out
 	public var gateText : string;
+	public var tutorialAt : float;		// when the tutorial on screen was read out (TutorialTick closes it)
 	public var camFollowOff : bool;		// neuro_camera_follow(false): leave the camera alone
 	public var camLocked : bool;		// the camera is locked on her fight target (by CameraTick)
 	public var dialogAcceptAt : float;	// a dialogue pick shown highlighted, played at this time (Now)
 	public var dialogAcceptIdx : int;
 	public var walkPinOn : bool;		// WalkPin placed the map's waypoint for this walk
 	public var walkPinPos : Vector;
+	public var followTarget : CActor;		// neuro_follow: who Geralt follows (state NeuroProbe_Follow)
+	public var followLabel : string;
+	public var followDist : float;
+	public var ladderOK : bool;			// NPTakeLadder: at a ladder, the interact input counts as pressed
 	public var sensesUntil : float;		// witcher senses switch off again at this time
 	public var bookPopup : BookPopupFeedback;	// the letter on screen for chat
 	public var pageLines : array< string >;	// the last long list, for neuro_more
@@ -1422,6 +1427,9 @@ statemachine class CNeuroProbe
 		if( sensesUntil > 0 )
 			SensesOff();
 		fightTarget = NULL;
+		followTarget = NULL;
+		climbOK = false;
+		ladderOK = false;
 		headingOverride = false;
 		if( steerActive )
 			steerCancelled = true;
@@ -2298,7 +2306,7 @@ statemachine class CNeuroProbe
 
 		npc = Craftsman( comp );
 		if( !npc )
-			return "crafts: stand next to a blacksmith or armorer first (neuro_talk_name(blacksmith))";
+			return "crafts: stand next to a blacksmith or armorer first (neuro_talk(blacksmith))";
 		mgr = new W3CraftingManager in this;
 		mgr.Init( comp );
 		names = GetWitcherPlayer().GetCraftingSchematicsNames();
@@ -2494,7 +2502,7 @@ statemachine class CNeuroProbe
 
 		if( n < 0 || n >= known.Size() || !known[n] )
 		{
-			Notify( "use: unknown id " + IntToString( n ) + ", neuro_objects() lists them" );
+			Notify( "use: unknown id " + IntToString( n ) + ", neuro_nearby(0, objects) lists them" );
 			return;
 		}
 		e = known[n];
@@ -2521,7 +2529,7 @@ statemachine class CNeuroProbe
 		ic = theGame.GetInteractionsManager().GetActiveInteraction();
 		if( !ic )
 		{
-			Notify( "interact: nothing to use right in front of Geralt (step closer or turn: neuro_objects() lists what's around)" );
+			Notify( "interact: nothing to use right in front of Geralt (step closer or turn: neuro_nearby(0, objects) lists what's around)" );
 			return;
 		}
 		pressKey = "interact";
@@ -2732,7 +2740,7 @@ statemachine class CNeuroProbe
 		var root, cur : CR4MenuBase;
 		var here : Vector;
 		var s, menu : string;
-		var loot, shop, stash, gwent, deck, book : bool;
+		var loot, shop, stash, gwent, deck, book, noticeOpen : bool;
 		var heal : int;
 
 		root = (CR4MenuBase)theGame.GetGuiManager().GetRootMenu();
@@ -2745,6 +2753,8 @@ statemachine class CNeuroProbe
 				menu += "/" + NameToString( cur.GetMenuName() );
 			if( root.GetMenuName() == 'PopupMenu' && (BookPopupFeedback)root.GetMenuInitData() )
 				book = true;
+			if( (CR4NoticeBoardMenu)root )
+				noticeOpen = true;
 		}
 		if( GetLootPopup() )
 			loot = true;
@@ -2783,6 +2793,12 @@ statemachine class CNeuroProbe
 		s += ",popup=" + PopupState();
 		s += ",menu=" + menu;
 		s += GateText();
+		// what's relevant now: the bridge offers horse, water, travel and list actions only then
+		s += ",swim=" + NPBool( thePlayer.IsSwimming() || thePlayer.IsDiving() );
+		s += ",horse=" + NPBool( thePlayer.IsUsingHorse() );
+		s += ",resume=" + NPBool( hasResume );
+		s += ",more=" + NPBool( pageAt < pageLines.Size() );
+		s += ",noticeboard=" + NPBool( noticeOpen );
 		s += ",task=" + NameToString( GetCurrentStateName() );
 		if( GetCurrentStateName() == 'NeuroProbe_Fight' )
 			s += ",stance=" + IntToString( fightStance );
@@ -2802,6 +2818,9 @@ statemachine class CNeuroProbe
 		var mgr : W3AlchemyManager;
 		var recipes : array< SAlchemyRecipe >;
 		var i, pts, mut, cook : int;
+		var comp : W3CraftsmanComponent;
+		var stashes : array< CGameplayEntity >;
+		var sign, crafter : bool;
 
 		if( gateText != "" && WallNow() - gateAt < 5.0 )
 			return gateText;
@@ -2821,7 +2840,13 @@ statemachine class CNeuroProbe
 					cook += 1;
 			delete mgr;
 		}
-		gateText = ",skillpts=" + IntToString( pts ) + ",mutslot=" + IntToString( mut ) + ",canbrew=" + IntToString( cook );
+		if( SignpostHere() )
+			sign = true;
+		if( Craftsman( comp ) )
+			crafter = true;
+		FindGameplayEntitiesInRange( stashes, thePlayer, 40.0, 1, '', 0, NULL, 'W3Stash' );
+		gateText = ",skillpts=" + IntToString( pts ) + ",mutslot=" + IntToString( mut ) + ",canbrew=" + IntToString( cook )
+			+ ",signpost=" + NPBool( sign ) + ",crafter=" + NPBool( crafter ) + ",stashnear=" + NPBool( stashes.Size() > 0 );
 		return gateText;
 	}
 
@@ -4335,18 +4360,57 @@ statemachine class CNeuroProbe
 		NPLog( "guide", "warm: " + got );
 	}
 
+	// One glance: the objective and where it is, HP, the three people or things that matter most
+	// around (with ids; the nearby list is refreshed, so they work with walk_to, talk, follow), and
+	// anything urgent. Saves her calling quests, nearby and places just to get her bearings.
+	public function StatusText() : string
+	{
+		var pos : Vector;
+		var label, t, near, line, rest, urgent : string;
+		var i, pts : int;
+		var witcher : W3PlayerWitcher;
+		var lm : W3LevelManager;
+
+		if( FindHighlightedQuestPin( pos, label ) )
+			t = "Objective: " + ObjectiveText() + ", " + FloatToStringPrec( VecDistance2D( thePlayer.GetWorldPosition(), pos ), 0 ) + " m " + Compass( pos );
+		else
+			t = "No objective tracked (quests, then track)";
+		t += "<br>HP " + Pct( thePlayer.GetStatPercents( BCS_Vitality ) );
+		if( thePlayer.IsInCombat() )
+			t += ", in a fight (combat shows the enemies)";
+		near = ListNearby( 40.0 );
+		if( near == "Nobody nearby" )
+			t += "<br>Around: nobody within 40 m";
+		else
+		{
+			t += "<br>Around (nearby lists all):";
+			rest = near;
+			for( i = 0; i < 3 && StrSplitFirst( rest, "<br>", line, rest ); i += 1 )
+				t += "<br>" + line;
+		}
+		if( PassiveHurt() != "" )
+			urgent += "<br>Urgent: " + PassiveHurt();
+		if( thePlayer.GetStatPercents( BCS_Vitality ) < 0.35 )
+			urgent += "<br>Urgent: low HP (drink a potion, eat, or meditate)";
+		urgent += WeightWarning();
+		if( !IsCiri() )
+		{
+			witcher = GetWitcherPlayer();
+			lm = witcher.levelManager;
+			pts = lm.GetPointsFree( ESkillPoint );
+			if( pts > 0 )
+				urgent += "<br>" + IntToString( pts ) + " skill point(s) to spend (skills)";
+		}
+		return t + urgent;
+	}
+
 	// After a load or a reload: what's true now. Ids, damage, enemies from before the load are gone.
 	public function ResetSummary() : string
 	{
 		var pos : Vector;
 		var label, t : string;
 
-		t = "The game (re)loaded: Geralt HP " + Pct( thePlayer.GetStatPercents( BCS_Vitality ) );
-		if( thePlayer.IsInCombat() )
-			t += ", enemies around";
-		if( FindHighlightedQuestPin( pos, label ) )
-			t += ". Tracked: " + ObjectiveText() + ", " + FloatToStringPrec( VecDistance2D( thePlayer.GetWorldPosition(), pos ), 0 ) + " m " + Compass( pos );
-		t += ". What happened before the load (damage, enemies, list ids) no longer applies: neuro_nearby() and neuro_combat() show what's here now.";
+		t = "The game (re)loaded. What happened before it (damage, enemies, list ids) no longer applies.<br>" + StatusText();
 		return t;
 	}
 
@@ -4551,7 +4615,7 @@ statemachine class CNeuroProbe
 		if( WallNow() - MaxF( lastSave, lastSaveHint ) < 600.0 )
 			return;
 		lastSaveHint = WallNow();
-		Notify( why + ": a good moment to save, neuro_save()" );
+		AutoSaveTick();		// saves when nothing is going on (no fight, scene, menu, damage)
 	}
 
 	// ----------------------------------------------------------- notice boards
@@ -5767,6 +5831,7 @@ statemachine class CNeuroProbe
 		NPGwentTick();
 		PopupTick();
 		DialogAcceptTick();
+		TutorialTick();
 		CiriSwitchTick();
 		HorseTick();
 		if( menuWatchOff || !thePlayer )
@@ -6372,7 +6437,21 @@ statemachine class CNeuroProbe
 		if( text == "" || text == lastTutorial )
 			return;
 		lastTutorial = text;
-		Notify( "Tutorial: " + NPClean( StripTags( text ) ) + " (neuro_tutorial_continue() to go on)", true );
+		tutorialAt = WallNow();
+		Notify( "Tutorial: " + NPClean( StripTags( text ) ) + " (it closes by itself in a few seconds)", true );
+	}
+
+	// From MenuTick: a tutorial closes by itself 8 s after it was read out (enough to read it).
+	public function TutorialTick()
+	{
+		var popup : CR4TutorialPopup;
+
+		if( tutorialAt <= 0 || WallNow() - tutorialAt < 8.0 )
+			return;
+		tutorialAt = 0;
+		popup = TutorialPopupRef();
+		if( popup && popup.NeuroText() != "" )
+			popup.NeuroContinue();
 	}
 
 	public function ContinueTutorial()
@@ -6400,6 +6479,22 @@ statemachine class CNeuroProbe
 		return SideText( AngleDistance( VecHeading( toP ), thePlayer.GetHeading() ) );
 	}
 
+	// A container worth walking over for: a quest item, or anything that isn't a book or junk and is
+	// worth 20 crowns or more.
+	public function WorthDetour( c : W3Container, items : array< SItemUniqueId > ) : bool
+	{
+		var inv : CInventoryComponent;
+		var i : int;
+
+		if( c.HasQuestItem() )
+			return true;
+		inv = c.GetInventory();
+		for( i = 0; i < items.Size(); i += 1 )
+			if( !inv.IsItemReadable( items[i] ) && !inv.IsItemJunk( items[i] ) && inv.GetItemPrice( items[i] ) >= 20 )
+				return true;
+		return false;
+	}
+
 	public function ScoutTick()
 	{
 		var ents : array< CGameplayEntity >;
@@ -6424,8 +6519,9 @@ statemachine class CNeuroProbe
 			scouted.Clear();
 		me = thePlayer.GetWorldPosition();
 
-		// containers: at most 3 per notice, ones she can take freely first, named by their
-		// first items (villages are full of barrels; a bare "Container" list was noise)
+		// containers: at most 3 per notice, only ones worth a detour (WorthDetour: a quest item, or
+		// something of value that isn't a book or junk), free to take unless it's a quest item; named
+		// by their first items. Piles of books in Kaer Morhen were most of her messages.
 		FindGameplayEntitiesInRange( ents, thePlayer, 20.0, 40, '', 0, NULL, 'W3Container' );
 		for( k = 0; k < 2; k += 1 )		// pass 0: free to take, pass 1: [Steal]
 		{
@@ -6445,6 +6541,8 @@ statemachine class CNeuroProbe
 					herbs += 1;
 					continue;
 				}
+				if( !WorthDetour( c, items ) || ( k == 1 && !c.HasQuestItem() ) )
+					continue;
 				if( n >= 3 )
 				{
 					more += 1;
@@ -6465,7 +6563,7 @@ statemachine class CNeuroProbe
 			}
 		}
 		if( more > 0 )
-			text += "<br>+" + IntToString( more ) + " more containers (neuro_containers lists them)";
+			text += "<br>+" + IntToString( more ) + " more containers (neuro_nearby(0, containers) lists them)";
 
 		actors = GetActorsInRange( thePlayer, 30.0, 40, '', true );
 		for( i = 0; i < actors.Size() && n < 8; i += 1 )
@@ -7297,6 +7395,74 @@ statemachine class CNeuroProbe
 	// ----------------------------------------------------------- talking
 
 	// Walk up to NPC <id> and start talking, the way pressing the Talk key does.
+	// Follow a person or creature from the known list (see the NeuroProbe_Follow state).
+	public function FollowActor( id : int, dist : float )
+	{
+		var a : CActor;
+
+		if( id < 0 || id >= known.Size() || !known[id] )
+		{
+			Notify( "follow: unknown id " + IntToString( id ) + ", list nearby first" );
+			return;
+		}
+		a = (CActor)known[id];
+		if( !a || !a.IsAlive() || a == thePlayer )
+		{
+			Notify( "follow: " + IntToString( id ) + " isn't someone alive to follow" );
+			return;
+		}
+		FollowStart( a, dist );
+	}
+
+	// By name, within 60 m, whether or not the nearby list shows them (it leaves out people who
+	// can't be talked to right now, like Ciri waiting for the Kaer Morhen walls run).
+	public function FollowNamed( text : string, dist : float )
+	{
+		var npc : CNewNPC;
+
+		npc = NpcNamed( text, 60.0 );
+		if( !npc || !npc.IsAlive() )
+		{
+			Notify( "follow: no one called " + text + " within 60 m" );
+			return;
+		}
+		FollowStart( npc, dist );
+	}
+
+	public function FollowStart( a : CActor, dist : float )
+	{
+		if( thePlayer.IsUsingHorse() )
+		{
+			Notify( "follow: on foot only, dismount first" );
+			return;
+		}
+		StopAll( false );
+		followTarget = a;
+		followLabel = NPClean( a.GetDisplayName() );
+		followDist = 2.5;
+		if( dist > 0 )
+			followDist = ClampF( dist, 1.5, 10.0 );
+		GotoState( 'NeuroProbe_Follow' );
+	}
+
+	// The nearest person or thing within 60 m whose name contains text (exec functions can't call each
+	// other, so walk_to and walk_name share this).
+	public function WalkByName( text : string )
+	{
+		var i : int;
+
+		ListNearby( 60.0 );
+		for( i = 0; i < known.Size(); i += 1 )
+		{
+			if( known[i] && StrFindFirst( StrLower( known[i].GetDisplayName() ), StrLower( text ) ) >= 0 )
+			{
+				WalkToId( i );
+				return;
+			}
+		}
+		Notify( "walk_to: nobody called " + text + " nearby" );
+	}
+
 	public function TalkTo( id : int )
 	{
 		var npc : CNewNPC;
@@ -8055,9 +8221,9 @@ exec function neuro_help( optional topic : name )
 
 	switch( topic )
 	{
-		case 'move':	t = "neuro_nearby | neuro_walk_to(id) | neuro_walk_name(text) | neuro_walk_ahead | neuro_places | neuro_go(p, style) | neuro_explore | neuro_travel_style(auto|direct|road|explore) | neuro_stop | neuro_unstuck | neuro_dive | neuro_surface | neuro_air | neuro_underwater | neuro_doors"; break;
-		case 'combat':	t = "neuro_combat | neuro_threat(n) | neuro_attack(id, heavy) | neuro_auto_next(bool) | neuro_dodge(left|right|forward|back) | neuro_roll(dir) | neuro_guard(bool) | neuro_sign(igni|aard|quen|yrden|axii) | neuro_sign_at(sign, id) | neuro_shoot(id) | neuro_retreat | neuro_draw(steel|silver) | neuro_sheathe | neuro_potions | neuro_drink(n) | neuro_combat_slowmo(f) | neuro_bestiary(name) | as Ciri: neuro_blink(id) | neuro_charge(id)"; break;
-		case 'loot':	t = "neuro_containers | neuro_loot(id) | neuro_take_all | neuro_take(n) | neuro_close_loot | neuro_stash_open | neuro_stash(id) | neuro_unstash(id) | neuro_read(id)"; break;
+		case 'move':	t = "neuro_nearby | neuro_walk_to(id or name) | neuro_walk_ahead | neuro_places | neuro_go(p, style) | neuro_explore | neuro_travel_style(auto|direct|road|explore) | neuro_stop | neuro_unstuck | neuro_dive | neuro_surface | neuro_air | neuro_underwater | neuro_doors"; break;
+		case 'combat':	t = "neuro_combat | neuro_threat(n) | neuro_attack(id, heavy) | neuro_dodge(left|right|forward|back) | neuro_roll(dir) | neuro_guard(bool) | neuro_sign(igni|aard|quen|yrden|axii) | neuro_sign_at(sign, id) | neuro_shoot(id) | neuro_retreat | neuro_draw(steel|silver) | neuro_sheathe | neuro_potions | neuro_drink(n) | neuro_combat_slowmo(f) | neuro_bestiary(name) | as Ciri: neuro_blink(id) | neuro_charge(id)"; break;
+		case 'loot':	t = "neuro_nearby(0, containers) | neuro_loot(id) | neuro_take_all | neuro_take(n) | neuro_close_loot | neuro_stash_open | neuro_stash(id) | neuro_unstash(id) | neuro_read(id)"; break;
 		case 'items':	t = "neuro_inventory(gear|alchemy|ingredients|junk|books|all|name) | neuro_equip(id) | neuro_drop(id, qty) | neuro_repair(id) | neuro_read(id) | neuro_mutagens | neuro_slot_mutagen(id, slot) | neuro_remove_mutagen(slot) | neuro_alchemy | neuro_brew(id)"; break;
 		case 'skills':	t = "neuro_skills | neuro_skill_info(id) | neuro_learn(id, slot) | neuro_slot_skill(id, slot) | neuro_show(inventory|skills|alchemy|bestiary|map)"; break;
 		case 'travel':	t = "neuro_map(range) | neuro_waypoint(p) | neuro_waypoint_dir(m, dir) | neuro_waypoints | neuro_remove_waypoint(n) | neuro_go_waypoint(n) | neuro_signposts | neuro_fast_travel(n) | neuro_meditate(hours)"; break;
@@ -8071,6 +8237,12 @@ exec function neuro_help( optional topic : name )
 }
 
 // The next 8 lines of the last long list.
+// One glance: objective, HP, the three that matter most around, anything urgent.
+exec function neuro_status()
+{
+	NeuroProbe().Notify( NeuroProbe().StatusText() );
+}
+
 exec function neuro_more()
 {
 	NeuroProbe().Notify( NeuroProbe().MoreText() );
@@ -8207,11 +8379,24 @@ exec function neuro_resume_walk()
 }
 
 // List nearby actors with IDs and importance tags (also on Insert).
-exec function neuro_nearby( optional range : float )
+// kind: people (default), objects (levers, doors, items) or containers (chests, bodies)
+exec function neuro_nearby( optional range : float, optional kind : name )
 {
 	var r : float;
 
 	r = range;
+	if( kind == 'objects' )
+	{
+		NeuroProbe().Notify( NeuroProbe().ObjectsText( range ) );
+		return;
+	}
+	if( kind == 'containers' )
+	{
+		if( r <= 0 )
+			r = 20.0;
+		NeuroProbe().Notify( NeuroProbe().ListContainers( r ) );
+		return;
+	}
 	if( r <= 0 )
 		r = 40.0;
 	NeuroProbe().Notify( NeuroProbe().ListNearby( r ) );
@@ -8255,20 +8440,7 @@ exec function neuro_take( n : int )
 // Test helper: list people, then walk to the first one whose name contains <text>.
 exec function neuro_walk_name( text : string )
 {
-	var p : CNeuroProbe;
-	var i : int;
-
-	p = NeuroProbe();
-	p.ListNearby( 60.0 );
-	for( i = 0; i < p.known.Size(); i += 1 )
-	{
-		if( p.known[i] && StrFindFirst( StrLower( p.known[i].GetDisplayName() ), StrLower( text ) ) >= 0 )
-		{
-			p.WalkToId( i );
-			return;
-		}
-	}
-	p.Notify( "walk_name: nobody called " + text + " nearby" );
+	NeuroProbe().WalkByName( text );
 }
 
 // Known map places nearby (signposts, "?" spots, notice boards...) with p-IDs.
@@ -8279,7 +8451,7 @@ exec function neuro_places( optional range : float )
 	r = range;
 	if( r <= 0 )
 		r = 300.0;
-	NeuroProbe().Notify( NeuroProbe().ListPlaces( r ) );
+	NeuroProbe().Notify( NeuroProbe().ListPlaces( r ) + "<br>" + NeuroProbe().SignpostsText() );
 }
 
 // Walk to place <id> from neuro_places (the number after "p").
@@ -8534,9 +8706,35 @@ exec function neuro_combat_slowmo( scale : float )
 }
 
 // Walk up to person <id> (from neuro_nearby) and start talking.
-exec function neuro_talk( id : int )
+// Follow person id (escorts, chases, "follow me"): close behind them along their own path, climbing
+// where they climb, until stop() or another order. dist: how close to keep (default 2.5 m).
+// target: an id from nearby, or a name within 60 m (e.g. Ciri, even when nearby doesn't list her)
+exec function neuro_follow( target : string, optional dist : float )
 {
-	NeuroProbe().TalkTo( id );
+	var id : int;
+
+	id = StringToInt( target, -1 );
+	if( id >= 0 )
+		NeuroProbe().FollowActor( id, dist );
+	else
+		NeuroProbe().FollowNamed( target, dist );
+}
+
+exec function neuro_follow_name( text : string, optional dist : float )
+{
+	NeuroProbe().FollowNamed( text, dist );
+}
+
+// target: an id from nearby, or a name or role (e.g. blacksmith, innkeeper)
+exec function neuro_talk( target : string )
+{
+	var id : int;
+
+	id = StringToInt( target, -1 );
+	if( id >= 0 )
+		NeuroProbe().TalkTo( id );
+	else
+		NeuroProbe().TalkByName( target );
 }
 
 // Test helper: find the nearest person within 300 m whose name contains <text>, walk over, talk.
@@ -8612,9 +8810,16 @@ exec function neuro_last()
 }
 
 // Walk to an actor by the ID from neuro_nearby.
-exec function neuro_walk_to( id : int )
+// target: an id from nearby, or a name (the nearest whose name contains it, e.g. merchant)
+exec function neuro_walk_to( target : string )
 {
-	NeuroProbe().WalkToId( id );
+	var id : int;
+
+	id = StringToInt( target, -1 );
+	if( id >= 0 )
+		NeuroProbe().WalkToId( id );
+	else
+		NeuroProbe().WalkByName( target );
 }
 
 // What chat sees on screen: one short line per action of hers (sent by the bridge).

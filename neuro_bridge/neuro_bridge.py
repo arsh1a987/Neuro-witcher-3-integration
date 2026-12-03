@@ -114,12 +114,14 @@ def shot_reason(message):
 # Orders that send Geralt somewhere. While he walks, a different one needs saying twice within 20 s:
 # a test model re-targeted every 7 s (four clues in a row), and the guide needs ~5 s to set off, so
 # Geralt never arrived anywhere. Emergency moves (retreat, escape_hazard, unstuck) aren't held.
-TRAVEL = {"walk_to", "walk_name", "walk_ahead", "go", "explore", "loot", "loot_sweep", "talk", "talk_name",
-          "follow_quest", "fast_travel", "board", "investigate", "follow_trail", "stash_open", "use", "resume_walk"}
+TRAVEL = {"walk_to", "walk_ahead", "go", "explore", "loot", "loot_sweep", "talk",
+          "follow_quest", "fast_travel", "board", "investigate", "follow_trail", "stash_open", "use", "resume_walk",
+          "follow"}
 CHANGE_SECS = 20.0
 
 STATE_KEYS = ("alive", "player", "combat", "threat", "scene", "choices", "loot", "shop", "stash", "gwent",
-              "deck", "book", "tutorial", "menu", "popup", "swarm", "task", "stance", "skillpts", "mutslot", "canbrew")
+              "deck", "book", "tutorial", "menu", "popup", "swarm", "task", "stance", "skillpts", "mutslot", "canbrew",
+              "swim", "horse", "resume", "more", "noticeboard", "signpost", "crafter", "stashnear")
 
 
 # Levers, doors and quest objects only react to the real interact key (native code), so the mod
@@ -289,9 +291,12 @@ ROWS = ["close", "ranged", "siege"]
 
 ACTIONS = {
     # exploring
-    "nearby": ("E", "List people, enemies, doors and objects around you, with ids for walk_to and talk. range in metres (optional).", {}, ""),
-    "walk_to": ("E", "Walk to something from nearby, by its id.", {}, ""),
-    "walk_name": ("E", "Walk to the nearest person or thing whose name contains text, e.g. merchant.", {}, ""),
+    "status": ("E", "One glance: the objective and where it is, your HP, the three people or things that matter most "
+                    "around (with ids for walk_to, talk, follow) and anything urgent. Start here when unsure.", {}, ""),
+    "nearby": ("E", "List what's around you with ids for walk_to, talk, follow, use and loot: people (default), objects "
+                    "(levers, doors, items) or containers (chests, bodies). range in metres (optional).",
+               {"kind": ["people", "objects", "containers"]}, ""),
+    "walk_to": ("E", "Walk to something: an id from nearby, or a name (the nearest whose name contains it, e.g. merchant).", {}, ""),
     "walk_ahead": ("E", "Walk straight ahead (metres optional).", {}, ""),
     "places": ("E", "List map places nearby (villages, camps, caves) as p<number>. Use the number with go.", {}, ""),
     "go": ("E", "Travel to place p<id> from places. rs: auto, direct, road or explore (optional).", {"rs": STYLES}, ""),
@@ -302,15 +307,15 @@ ACTIONS = {
     "resume_walk": ("E", "Continue the walk a fight interrupted (same destination, talk or loot at the end).", {}, ""),
     "dive": ("E", "Dive under water (while swimming).", {}, ""),
     "surface": ("E", "Swim back up for air.", {}, ""),
-    "containers": ("E", "List chests, bodies and other lootable containers nearby, with ids.", {}, ""),
     "loot": ("E", "Walk to container id and open it.", {}, ""),
     "loot_sweep": ("E", "Loot every container and body within radius metres (default 12, max 15), nearest first, taking everything; skips locked ones and anything that would be stealing. One summary of the haul at the end; a fight or any other command stops it.", {}, ""),
-    "talk": ("E", "Walk to person id from nearby and talk to them.", {}, ""),
-    "talk_name": ("E", "Find and talk to someone by name or role, e.g. blacksmith or innkeeper.", {}, ""),
+    "talk": ("E", "Walk to someone and talk to them: an id from nearby, or a name or role (e.g. blacksmith, innkeeper).", {}, ""),
+    "follow": ("E", "Follow someone closely along their own path (escorts, chases, 'follow me', climbing and jumping where "
+                    "they do): an id from nearby, or a name within 60 m (e.g. Ciri, even when nearby doesn't list her). "
+                    "Keeps going until stop() or another order; dist: how close (m).", {}, ""),
     "quests": ("E", "List your quests and the tracked objective.", {}, ""),
     "track": ("E", "Track quest id from quests.", {}, ""),
     "follow_quest": ("E", "Travel to the tracked quest objective. rs as in go (optional).", {"rs": STYLES}, ""),
-    "signposts": ("E", "List discovered signposts and harbors for fast travel.", {}, ""),
     "fast_travel": ("E", "Fast travel to signpost ft<id>; stand at a signpost first.", {}, ""),
     "board": ("E", "Read the nearest notice board.", {}, ""),
     "take_notice": ("E", "Take notice n from the notice board (often starts a contract).", {}, ""),
@@ -320,10 +325,8 @@ ACTIONS = {
     "read": ("E", "Read book or letter id from the inventory (shown on screen for chat).", {}, ""),
     "bestiary": ("EC", "Bestiary tips on a monster (weaknesses), by name.", {}, ""),
     "meditate": ("E", "Meditate for hours (0 = until morning): heals, refills potions.", {}, "g"),
-    "save": ("E", "Save the game.", {}, ""),
     "stash_open": ("E", "Open the stash (stand next to one).", {}, "g"),
     "more": ("ECTDLSSTGKMBU", "Show the next page of the last long list.", {}, ""),
-    "objects": ("E", "List levers, doors, items and other usable objects nearby, with ids.", {}, ""),
     "use": ("E", "Walk to object id from objects and use it (pull, open, pick up, examine).", {}, ""),
     "interact": ("EC", "Use whatever the game prompts for right in front of you.", {}, ""),
     "sneak": ("E", "Sneak (true): walk slowly and hear who is looking your way. false to stop.", {}, ""),
@@ -359,7 +362,6 @@ ACTIONS = {
     "threat": ("T", "Answer the held-time prompt: 1 fight, 2 run away, 3 ignore them.", {}, ""),
     "attack": ("CT", "Attack enemy id until it dies (heavy for heavy attacks). Someone who isn't hostile needs force=true.", {}, ""),
     "stance": ("ECT", "How Geralt fights from now on: aggressive (presses the attack), defensive (light attacks, steps aside when an attack comes) or signs (keeps distance, casts the equipped sign whenever stamina allows). Optional sign: aggressive/defensive also cast that sign whenever stamina allows (without one you get a 'stamina full' note and cast yourself). You still pick targets and potions.", {"style": STANCES, "sign": SIGNS}, "g"),
-    "auto_next": ("C", "After a kill, attack the next enemy automatically (true/false).", {}, ""),
     "dodge": ("CT", "Quick dodge left, right, forward or back.", {"dir": DIRS}, ""),
     "roll": ("CT", "Roll (Ciri: dash) left, right, forward or back.", {"dir": DIRS}, ""),
     "guard": ("CT", "Raise (true) or lower (false) your guard to parry.", {}, ""),
@@ -368,7 +370,7 @@ ACTIONS = {
     "shoot": ("CT", "Shoot enemy id with the crossbow (knocks flying enemies down).", {}, "g"),
     "bomb": ("CT", "Throw a bomb at enemy id. Optional bomb: which one by name, e.g. samum or dancing_star (default: whatever bomb is ready).", {}, "g"),
     "retreat": ("CT", "Run away from the enemies.", {}, ""),
-    "draw": ("ECT", "Draw a sword: steel (people), silver (monsters), or leave empty for the right one.", {"kind": ["steel", "silver", "auto"]}, ""),
+    "draw": ("CT", "Draw a sword: steel (people), silver (monsters), or leave empty for the right one.", {"kind": ["steel", "silver", "auto"]}, ""),
     "drink": ("ECT", "Drink a potion using its quick-slot number n (1-4) from potions. Never pass an inventory id.", {}, "g"),
     "blink": ("CT", "Ciri: teleport to strike enemy id and every enemy near it (-1 = nearest).", {}, "c"),
     "charge": ("CT", "Ciri: charged lunge at enemy id (-1 = nearest).", {}, "c"),
@@ -412,7 +414,6 @@ ACTIONS = {
     "continue": ("X", "Load the last checkpoint after dying.", {}, ""),
     "load_older": ("X", "Load the save before the last one, when Geralt keeps dying at the same spot.", {}, ""),
     "popup_choose": ("P", "Answer the game's message box: option n from its list.", {}, ""),
-    "tutorial_continue": ("U", "Close the tutorial message.", {}, ""),
 }
 FORCE_LOUD = ("Time is held", "Timed choice", "was defeated", "Geralt died", "Ciri died", "Level up",
               "Reminder:", "Tutorial:", "Combat started", "Combat over", "winds up an attack", "LOW HP",
@@ -504,7 +505,7 @@ def command(entry, name, data):
                 raise ValueError("%s must be one of %s" % (pn, ", ".join(enum)))
             args.append(v)
         else:
-            args.append('"' + re.sub(r'["()\\]', "", str(v)) + '"')
+            args.append('"' + re.sub(r"[\"'()\\]", "", str(v)) + '"')
     return "neuro_%s(%s)" % (name, ", ".join(args))
 
 
@@ -541,9 +542,26 @@ def situation(st):
 # Offered only when they have something to do, from the mod's state line: skills while skill points are
 # free, mutagens while an open slot could take a spare mutagen, alchemy while something can be brewed.
 # A state without the field (an older mod) leaves them on.
+# Also: water, horse, travel and list actions only when they apply ("!horse": only when NOT riding).
 GATED = {"skills": "skillpts", "skill_info": "skillpts", "learn": "skillpts", "slot_skill": "skillpts",
          "mutagens": "mutslot", "slot_mutagen": "mutslot", "remove_mutagen": "mutslot",
-         "alchemy": "canbrew", "brew": "canbrew"}
+         "alchemy": "canbrew", "brew": "canbrew",
+         "dive": "swim", "surface": "swim", "dismount": "horse", "gallop": "horse",
+         "mount": "!horse", "call_horse": "!horse", "escape_hazard": "swarm", "fast_travel": "signpost",
+         "crafts": "crafter", "craft": "crafter", "take_notice": "noticeboard", "stash_open": "stashnear",
+         "resume_walk": "resume", "more": "more"}
+
+
+def gated_off(name, st):
+    """Hidden because the state says it doesn't apply now. A field the state doesn't carry leaves it on."""
+    g = GATED.get(name)
+    if not g:
+        return False
+    v = st.get(g.lstrip("!"))
+    if v is None:
+        return False
+    on = v not in ("0", "false")
+    return on if g.startswith("!") else not on
 
 
 def wanted(cat, st):
@@ -558,7 +576,7 @@ def wanted(cat, st):
             continue
         if ("g" in e["flags"] and ciri) or ("c" in e["flags"] and not ciri):
             continue
-        if n in GATED and st.get(GATED[n]) == "0":
+        if gated_off(n, st):
             continue
         out.add(n)
     return out
@@ -725,9 +743,6 @@ class Bridge:
                 if sit == "L":
                     query = "Geralt has critical damage while looting. Close the loot window immediately; do not keep looting."
                     actions = ["close_loot"]
-                elif sit == "U":
-                    query = "Geralt has critical damage while a tutorial is blocking actions. Dismiss it immediately."
-                    actions = ["tutorial_continue"]
                 elif sit in ("M", "S", "ST", "B"):
                     query = "Geralt has critical damage while a menu is open. Close it immediately so he can heal."
                     actions = ["close_menu"]
@@ -782,10 +797,6 @@ class Bridge:
                 stage = "loot"
                 query = "Bee-swarm damage is active. Close the loot window now, then escape the hive."
                 actions = ["close_loot"]
-            elif sit == "U":
-                stage = "tutorial"
-                query = "Bee-swarm damage is active. Close the tutorial now, then escape the hive."
-                actions = ["tutorial_continue"]
             elif sit in ("M", "S", "ST", "B"):
                 stage = "menu"
                 query = "Bee-swarm damage is active. Close the menu now, then escape the hive."
@@ -813,16 +824,13 @@ class Bridge:
             await self.force("A dialogue is waiting for your answer.", "Pick an option with choose.",
                              ["choose", "haggle", "haggle_safe", "choices"],
                              "critical" if "Timed choice" in text else "medium", text)
-        elif st.get("tutorial") == "true" and prev.get("tutorial") != "true":
-            await self.force("A tutorial explains a game mechanic.", "Read it, then tutorial_continue.",
-                             ["tutorial_continue"], "low", text)
         elif (situation(st) == "E" and st.get("task") == "NeuroProbe_Idle"
               and time.time() - self.last_action > IDLE_FORCE_SECS):
             self.last_action = time.time()
             await self.force("You are exploring and haven't done anything for a while.",
                              "What next? A main or side quest, a contract from a notice board, an unexplored "
                              "place, someone to talk to, or Gwent: whatever you like, the main story can wait.",
-                             ["quests", "explore", "places", "board", "nearby", "follow_quest", "talk_name"], "low", "")
+                             ["status", "quests", "explore", "places", "board", "nearby", "follow_quest", "talk"], "low", "")
         if st.get("press") == "interact":
             await press_key(INTERACT_SCAN)
         elif st.get("press") == "dismount":
@@ -1048,7 +1056,13 @@ def selftest():
     assert command(cat["sign"], "sign", {"sign": "Igni"}) == "neuro_sign(igni)"
     assert command(cat["go"], "go", {"id": 3}) == "neuro_go(3)"
     assert command(cat["go"], "go", {"id": 3, "rs": "road"}) == "neuro_go(3, road)"
-    assert command(cat["walk_name"], "walk_name", {"text": 'the "merchant"'}) == 'neuro_walk_name("the merchant")'
+    assert command(cat["walk_to"], "walk_to", {"target": 'the "merchant\'s"'}) == 'neuro_walk_to("the merchants")'
+    assert command(cat["talk"], "talk", {"target": 12}) == 'neuro_talk("12")'
+    riding = {"alive": "true", "player": "geralt", "horse": "true", "swim": "false", "signpost": "false"}
+    w = wanted(cat, riding)
+    assert "dismount" in w and "gallop" in w and "mount" not in w and "dive" not in w and "fast_travel" not in w, w
+    w = wanted(cat, dict(riding, horse="false", signpost="true"))
+    assert "mount" in w and "dismount" not in w and "fast_travel" in w, w
     assert command(cat["attack"], "attack", {"id": 2, "heavy": True}) == "neuro_attack(2, true)"
     for bad in ({}, {"id": 1.5}):
         try:
@@ -1178,7 +1192,7 @@ def selftest():
         await t.on_action({"id": "2", "name": "investigate", "data": '{"id": 2}'})      # said twice: goes
         assert "not while" not in t.ws.messages[-1]["data"]["message"] and t.trip[1] == '{"id": 2}'
         t.state = {"task": "NeuroProbe_Idle"}
-        await t.on_action({"id": "3", "name": "walk_to", "data": '{"id": 5}'})          # idle: goes at once
+        await t.on_action({"id": "3", "name": "walk_to", "data": '{"target": "5"}'})    # idle: goes at once
         assert "not while" not in t.ws.messages[-1]["data"]["message"]
     asyncio.run(travel_tests())
     assert shot_reason("Geralt hit by Wolf, HP 80%") == ""

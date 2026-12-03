@@ -191,7 +191,7 @@ state NeuroProbe_Walk in CNeuroProbe
 		var world : CWorld;
 		var i, k, aim, side, look : int;
 		var pos : Vector;
-		var t0, sinceBetter, d, best, reach, limit, firstRecovery, left, right, pauseUntil : float;
+		var t0, sinceBetter, d, best, reach, limit, firstRecovery, left, right, pauseUntil, pauseFrom : float;
 		var epos : Vector;
 		var ok, done, triedDoor, vaulted : bool;
 		var door : CDoorComponent;
@@ -231,6 +231,24 @@ state NeuroProbe_Walk in CNeuroProbe
 		parent.steerActive = true;
 		while( !done )
 		{
+			// a cutscene or dialogue took over (the game moves Geralt itself; seen in the Kaer Morhen
+			// opening): stand by, then go on from wherever it left him, with the clock and the stuck
+			// checks starting fresh
+			if( theGame.IsDialogOrCutscenePlaying() )
+			{
+				parent.steerSpeed = 0;
+				pauseFrom = parent.Now();
+				while( theGame.IsDialogOrCutscenePlaying() && !parent.steerCancelled )
+				{
+					WatchdogFeed();
+					Sleep( 0.25 );
+				}
+				t0 += parent.Now() - pauseFrom;
+				best = 100000.0;
+				sinceBetter = 0;
+				prevPos = thePlayer.GetWorldPosition();
+				parent.steerActive = true;
+			}
 			// a person walking about: track them, but only on a path that ends at them (the door and
 			// dead-end steps follow paths too, and got turned into straight walks at the person)
 			pos = thePlayer.GetWorldPosition();
@@ -743,6 +761,8 @@ state NeuroProbe_Walk in CNeuroProbe
 		var z, before : float;
 		var hops : int;
 		var ok : bool;
+		var ladders : int;
+		var laddered : bool;
 
 		world = theGame.GetWorld();
 		parent.planPartialOK = true;
@@ -763,6 +783,23 @@ state NeuroProbe_Walk in CNeuroProbe
 			goal.Z = z;
 			before = VecDistance2D( me, goal );
 			ok = WalkRoute( goal, range );
+			// no way on this level to a goal a level up or down: a ladder there, then ask again (twice
+			// at most); the guide may try the goal again from the new level
+			me = thePlayer.GetWorldPosition();
+			if( !ok && parent.failReason == "no_route" && !parent.steerCancelled && ladders < 2 && AbsF( goal.Z - me.Z ) > 2.0 )
+			{
+				ladders += 1;
+				laddered = NPTakeLadder( parent, goal, goal.Z > me.Z );
+				parent.steerActive = false;
+				if( laddered )
+				{
+					parent.Notify( "Took a ladder toward " + parent.walkLabel + ": asking for the way again" );
+					parent.failReason = "";
+					guideFails.Clear();
+					ok = true;
+					continue;
+				}
+			}
 			if( parent.lastPlanPartial )
 			{
 				ok = before - VecDistance2D( thePlayer.GetWorldPosition(), goal ) >= 5.0;
@@ -2161,4 +2198,303 @@ state NeuroProbe_Walk in CNeuroProbe
 		return text;
 	}
 
+}
+
+// ---- following someone: escorts, chases, "follow me", Ciri along the Kaer Morhen walls.
+// Geralt keeps close behind along the path the person actually takes (a point every 0.7 m they move),
+// so he goes where they went (round a wall, up a ledge) instead of straight at them; with a clear line
+// on the same level he cuts straight to them. Their path going up a ledge: the stick counts as the climb
+// input (climbOK). A level up or down: a ladder (NPTakeLadder). Stuck at their height: a jump.
+// Sprints to catch up, walks the last few metres, waits close behind while they stand. Ends on stop()
+// or any other order, a fight, a real stick, or when they're gone or 80 m+ away.
+state NeuroProbe_Follow in CNeuroProbe
+{
+	event OnEnterState( prevStateName : name )
+	{
+		super.OnEnterState( prevStateName );
+		FollowEntry();
+	}
+
+	// the walk state's wall check (state functions aren't shared): a ray at chest height
+	function WallBetween( a : Vector, b : Vector ) : bool
+	{
+		var hit, normal : Vector;
+
+		a.Z += 1.5;
+		b.Z += 1.5;
+		return theGame.GetWorld().StaticTrace( a, b, hit, normal );
+	}
+
+	entry function FollowEntry()
+	{
+		var who : CActor;
+		var me, there, aim, last, prev : Vector;
+		var crumbs : array< Vector >;
+		var i, reached, jumps : int;
+		var gap, stuck, jumpAt, lastMove : float;
+		var label, why : string;
+		var world : CWorld;
+		var stoppedTold, climbed : bool;
+		var ladderFails : int;
+		var aimWas : Vector;
+		var bestD, progAt : float;
+		var player : CR4Player;
+
+		who = parent.followTarget;
+		label = parent.followLabel;
+		world = theGame.GetWorld();
+		if( !who )
+		{
+			parent.GotoState( 'NeuroProbe_Idle' );
+			return;
+		}
+		parent.Notify( "Following " + label + ", " + FloatToStringPrec( VecDistance2D( thePlayer.GetWorldPosition(), who.GetWorldPosition() ), 0 )
+			+ " m away: close behind, along their path. stop() or any other order ends it" );
+		parent.NPLog( "follow", "start=" + NPClean( label ) + ";dist=" + NPF( parent.followDist ) );
+		last = who.GetWorldPosition();
+		crumbs.PushBack( last );
+		prev = thePlayer.GetWorldPosition();
+		lastMove = parent.Now();
+		progAt = parent.Now();
+		bestD = 100000.0;
+		jumpAt = -10.0;
+		parent.steerCancelled = false;
+		parent.steerActive = true;
+		while( true )
+		{
+			Sleep( 0.1 );
+			if( parent.steerCancelled || !parent.steerActive )
+			{
+				why = "interrupted";
+				break;
+			}
+			if( !who || !who.IsAlive() )
+			{
+				why = "gone";
+				break;
+			}
+			if( theGame.IsDialogOrCutscenePlaying() )
+			{
+				parent.steerSpeed = 0;
+				continue;
+			}
+			if( thePlayer.IsInCombat() )
+			{
+				why = "fight";
+				break;
+			}
+			me = thePlayer.GetWorldPosition();
+			there = who.GetWorldPosition();
+			gap = VecDistance2D( me, there );
+			if( gap > 80.0 )
+			{
+				why = "lost";
+				break;
+			}
+			// their path: a point every 0.7 m they move
+			if( VecDistance( there, last ) >= 0.7 )
+			{
+				crumbs.PushBack( there );
+				last = there;
+				lastMove = parent.Now();
+				stoppedTold = false;
+			}
+			// points he has reached (the furthest one within 1 m among the next twelve) are done
+			reached = -1;
+			for( i = 0; i < crumbs.Size() && i < 12; i += 1 )
+				if( VecDistance2D( me, crumbs[i] ) < 1.0 && AbsF( me.Z - crumbs[i].Z ) < 1.5 )
+					reached = i;
+			for( i = 0; i <= reached; i += 1 )
+				crumbs.Erase( 0 );
+			// same level and nothing in between: straight to them
+			if( AbsF( me.Z - there.Z ) < 1.0 && gap < 30.0 && !WallBetween( me, there ) && world.NavigationLineTest( me, there, 0.4 ) )
+			{
+				crumbs.Clear();
+				crumbs.PushBack( there );
+			}
+			// close behind: stand (an escort stops to talk, or waits for Geralt)
+			if( gap <= parent.followDist && AbsF( me.Z - there.Z ) < 1.5 && !WallBetween( me, there ) )
+			{
+				parent.steerSpeed = 0;
+				parent.climbOK = false;
+				thePlayer.SetSprintToggle( false );
+				progAt = parent.Now();
+				if( !stoppedTold && parent.Now() - lastMove > 15.0 )
+				{
+					stoppedTold = true;
+					parent.Notify( label + " has stopped here. Still following: stop() or another order ends it" );
+				}
+				prev = me;
+				continue;
+			}
+			if( crumbs.Size() == 0 )
+				crumbs.PushBack( there );
+			aim = crumbs[0];
+			parent.steerHeading = VecHeading( aim - me );
+			parent.steerSpeed = 1.0;
+			if( gap < 5.0 && aim.Z > me.Z - 1.0 )
+				parent.steerSpeed = 0.6;		// walk the last metres (not at a drop: walking stops at ledge edges)
+			parent.steerActive = true;
+			parent.climbOK = aim.Z > me.Z + 0.8 && aim.Z < me.Z + 3.0;	// their path goes up a low ledge here
+			thePlayer.SetSprintToggle( gap > 7.0 && !thePlayer.IsInInterior() );
+			// stuck = no progress toward the point (height counted) for that long; moving about doesn't
+			// count (under a point a level up he circled for a minute)
+			if( VecDistance( aim, aimWas ) > 0.1 )
+			{
+				aimWas = aim;
+				bestD = 100000.0;
+			}
+			if( VecDistance( me, aim ) < bestD - 0.5 )
+			{
+				bestD = VecDistance( me, aim );
+				progAt = parent.Now();
+			}
+			stuck = parent.Now() - progAt;
+			prev = me;
+			// their path is a level up: a ladder as soon as he's under it or stuck; a level down: once
+			// running off the edge didn't work (twice at most each way before giving ladders up)
+			if( ladderFails < 2 && ( ( aim.Z > me.Z + 2.0 && ( stuck > 1.0 || VecDistance2D( me, aim ) < 3.0 ) )
+				|| ( aim.Z < me.Z - 2.0 && stuck > 1.5 ) ) )
+			{
+				climbed = NPTakeLadder( parent, aim, aim.Z > me.Z );
+				if( climbed )
+					parent.Notify( "Took a ladder after " + label );
+				else
+					ladderFails += 1;
+				progAt = parent.Now();
+				bestD = 100000.0;
+				prev = thePlayer.GetWorldPosition();
+				continue;
+			}
+			// stuck at about their height: a jump (a gap or a low wall they got over), at most every 2 s
+			if( stuck > 1.0 && AbsF( aim.Z - me.Z ) < 1.5 && parent.Now() - jumpAt > 2.0 )
+			{
+				player = thePlayer;
+				player.substateManager.QueueStateExternal( 'Jump' );		// the game's own jump, as the key does
+				jumpAt = parent.Now();
+				jumps += 1;
+				parent.NPLog( "follow", "jump=" + IntToString( jumps ) + ";gap=" + NPF( gap ) + ";dz=" + NPF( aim.Z - me.Z ) );
+			}
+			if( stuck > 8.0 )
+			{
+				why = "stuck";
+				break;
+			}
+		}
+		parent.steerSpeed = 0;
+		parent.climbOK = false;
+		thePlayer.SetSprintToggle( false );
+		parent.NPLog( "follow", "end=" + why + ";jumps=" + IntToString( jumps ) );
+		if( why == "gone" )
+			parent.Notify( "Stopped following " + label + ": they're gone" );
+		else if( why == "fight" )
+			parent.Notify( "Stopped following " + label + " for a fight: follow again after it" );
+		else if( why == "lost" )
+			parent.Notify( "Lost " + label + ": more than 80 m ahead. walk_to or follow_quest to catch up" );
+		else if( why == "stuck" )
+			parent.Notify( "Stuck following " + label + ", " + FloatToStringPrec( gap, 0 ) + " m behind: try walk_to them, or another way" );
+		if( why != "interrupted" )
+		{
+			parent.steerActive = false;
+			parent.followTarget = NULL;
+			if( parent.GetCurrentStateName() == 'NeuroProbe_Follow' )
+				parent.GotoState( 'NeuroProbe_Idle' );
+		}
+	}
+}
+
+// ---- ladders, for walks and follow: the ladder toward a goal a level up or down. Up: one whose foot is
+// on his level; down: one whose foot is 1.5 m+ below him and not below the goal's level, within 15 m.
+// He walks to it (up: 1.5 m in front of its face, its heading points to the side you climb from; down:
+// next to it), then the interact input counts as pressed while he faces it (probe.ladderOK, see the
+// CExplorationInput wrapper): the game mounts it exactly as on E. Toward its face climbs, away climbs
+// down. Done once he has moved 1.5 m+ that way and stopped. False: no ladder, or it didn't take him.
+latent function NPTakeLadder( probe : CNeuroProbe, target : Vector, goUp : bool ) : bool
+{
+	var ents : array< CGameplayEntity >;
+	var i, best : int;
+	var me, lp, foot, face : Vector;
+	var score, bestScore, spent, z0, far, still : float;
+	var player : CR4Player;
+
+	player = thePlayer;
+	me = thePlayer.GetWorldPosition();
+	FindGameplayEntitiesInRange( ents, thePlayer, 25.0, 20, '', 0, NULL, 'W3LadderInteraction' );
+	best = -1;
+	for( i = 0; i < ents.Size(); i += 1 )
+	{
+		lp = ents[i].GetWorldPosition();
+		if( goUp && AbsF( lp.Z - me.Z ) > 2.0 )
+			continue;		// its foot isn't on his level
+		if( !goUp && ( lp.Z > me.Z - 1.5 || lp.Z < target.Z - 2.0 || VecDistance2D( me, lp ) > 15.0 ) )
+			continue;		// doesn't lead down from here to about the goal's level
+		score = VecDistance2D( me, lp ) + VecDistance2D( lp, target );
+		if( best < 0 || score < bestScore )
+		{
+			best = i;
+			bestScore = score;
+		}
+	}
+	if( best < 0 )
+	{
+		probe.NPLog( "ladder", "none;found=" + IntToString( ents.Size() ) + ";up=" + NPBool( goUp ) );
+		return false;
+	}
+	lp = ents[best].GetWorldPosition();
+	face = ents[best].GetHeadingVector();
+	foot = lp + face * 1.5;
+	if( !goUp )
+		foot = lp + face * 0.6;		// beside its top (the entity sits at the foot, the top is above it)
+	foot.Z = me.Z;
+	probe.NPLog( "ladder", "go=" + NPF( VecDistance2D( me, lp ) ) + "m;up=" + NPBool( goUp ) + ";at=" + NPF( lp.X ) + " " + NPF( lp.Y ) + " " + NPF( lp.Z ) );
+	probe.climbOK = false;
+	while( spent < 8.0 && VecDistance2D( thePlayer.GetWorldPosition(), foot ) > 0.5 && !probe.steerCancelled )
+	{
+		me = thePlayer.GetWorldPosition();
+		probe.steerHeading = VecHeading( foot - me );
+		probe.steerSpeed = 0.6;
+		probe.steerActive = true;
+		Sleep( 0.1 );
+		spent += 0.1;
+	}
+	me = thePlayer.GetWorldPosition();
+	if( VecDistance2D( me, foot ) > 1.5 )
+	{
+		probe.NPLog( "ladder", "unreached=" + NPF( VecDistance2D( me, foot ) ) );
+		return false;		// couldn't get to it (scaffolding, walls)
+	}
+	z0 = me.Z;
+	spent = 0;
+	probe.climbOK = goUp;
+	probe.ladderOK = true;
+	while( spent < 14.0 && !probe.steerCancelled )
+	{
+		me = thePlayer.GetWorldPosition();
+		// on it (the exploration interaction runs, or he has moved): the interact input goes back to the
+		// real key, which on a ladder means letting go
+		if( probe.ladderOK && ( player.substateManager.GetStateCur() == 'Interaction' || AbsF( me.Z - z0 ) >= 0.3 ) )
+			probe.ladderOK = false;
+		if( goUp || AbsF( me.Z - z0 ) < 0.3 )
+			probe.steerHeading = VecHeading( lp - foot );		// toward its face: mounts it, then climbs up
+		else
+			probe.steerHeading = VecHeading( face );		// on it, going down: pull back
+		probe.steerSpeed = 0.6;
+		probe.steerActive = true;
+		Sleep( 0.1 );
+		spent += 0.1;
+		if( ( goUp && me.Z - z0 > far + 0.05 ) || ( !goUp && z0 - me.Z > far + 0.05 ) )
+		{
+			far = AbsF( me.Z - z0 );
+			still = 0;
+		}
+		else
+			still += 0.1;
+		if( far > 1.5 && still >= 1.0 )
+			break;
+	}
+	probe.ladderOK = false;
+	probe.climbOK = false;
+	me = thePlayer.GetWorldPosition();
+	probe.NPLog( "ladder", "moved=" + NPF( me.Z - z0 ) + ";secs=" + NPF( spent ) );
+	return far > 1.5;
 }

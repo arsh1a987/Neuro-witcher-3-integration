@@ -11,6 +11,11 @@ A script mod plus a small Python bridge that let Neuro-sama play **The Witcher 3
 | `neuro_bridge/mock_neuro.py` | A stand-in for Neuro, for testing the bridge without her: you type the actions |
 | `neuro_bridge/llm_neuro.py` | A stand-in for Neuro driven by a local LLM (LM Studio), which logs every decision and result |
 | `neuro_bridge/llm_log_report.py` | Summary of an `llm_neuro.py` session: success rates per action, failures and their reasons, repeats |
+| [`ACTIONS.md`](ACTIONS.md) | Every action Neuro can be offered, with its arguments and when she gets it |
+
+## What she's offered
+
+The bridge registers only the actions that fit the moment: about 39 while exploring, 19 in a fight, a handful in a dialogue, shop or menu. The situation decides (exploring, combat, dialogue, loot window...), and some actions also wait for a condition: horse actions while riding, `dive` while swimming, `fast_travel` at a signpost, skills while skill points are free, alchemy while something can be brewed, and so on. Some things happen without her: tutorials close themselves after she has had time to read them, quest updates and level-ups save the game when it's safe, and the next enemy is attacked after a kill. `status` gives her her bearings in one call: the objective and where it is, HP, the three people or things that matter most around her (with ids), and anything urgent. The full list is in [ACTIONS.md](ACTIONS.md).
 
 ## Requirements
 
@@ -70,6 +75,10 @@ Around that:
 - **Other floors:** a person, clue or container keeps its real height, so a walk never settles for the floor above or below it, and "no route" names the level difference.
 - **Long trips:** they go in 110 m hops.
 - **Changing course:** while Geralt walks, an order to go somewhere else has to be sent twice within 20 s (the bridge holds the first one). A test model re-targeted every few seconds and never arrived anywhere.
+- **Ladders:** a goal a level up or down with no route on this level: Geralt walks to the ladder that leads there and climbs it, then the route is asked for again. The mod mounts the ladder itself, the way the interact key would, with no key press from outside.
+- **Cutscenes:** a walk stands still while a scene plays, then carries on from wherever the scene left Geralt.
+
+**Following someone** (`follow`, by id or by name): for escorts, chases and "follow me". Geralt keeps close behind along the path the person actually takes, straight to them when the line is clear, up ladders and low ledges where their path goes, a jump at gaps (the game's own jump), sprinting to catch up and waiting close by when they stop. It ends on any other order, a fight, or when they are gone. Written for Ciri's run along the Kaer Morhen walls; that run itself isn't fully tested yet.
 - **Arriving:** a walk only counts as arrived with no wall between him and the goal.
 - **Steering:** short rays around him (whiskers) steer him off walls; doors in front are opened ahead of time.
 - **Getting stuck:** he tries, in order, the door, a vault, then a sidestep.
@@ -100,6 +109,7 @@ Walks end with a result Neuro can act on: `ok`, or a reason such as `blocked`, `
 
 - **Loot sweep:** `loot_sweep` takes everything free to take within 12 m, one container after another, with the game's loot window shown for each. It skips locked containers and anything that would be stealing, picks herbs without a window, and stops for fights or any other command.
 - **Arriving:** after a walk she gets a summary of what's within 8 m: people and their trade, closed doors, notice boards, signposts, clues, containers and herbs.
+- **On the way:** while walking she hears about enemies that haven't noticed Geralt, undiscovered places, and containers worth a detour (a quest item, or something that isn't a book or junk and is worth 20+ crowns). `nearby(0, containers)` lists every container.
 - **Gear:** the inventory and the equip message show how each piece compares with what's worn ("+18 vs worn").
 - **Dialogue:** subtitles aren't sent, since Neuro hears the game's audio. Dialogue choices, books, notices and tutorials are.
 - **Fewer stale messages:** messages that only matter while current (wind-up warnings, the scouting list, the stamina cue) replace an older one still waiting in the queue, so she never reads a backlog of them.
