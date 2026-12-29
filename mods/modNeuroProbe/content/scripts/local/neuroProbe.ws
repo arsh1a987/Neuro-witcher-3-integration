@@ -14,6 +14,8 @@
 import function TW3SE_Lua(code : string) : string;
 import function TW3SE_GetBool(o : IScriptable, field : string) : bool;
 import function TW3SE_SetBool(o : IScriptable, field : string, value : bool) : bool;
+import function TW3SE_GetVar(key : string) : string;		// kept outside the save, between sessions
+import function TW3SE_SetVar(key : string, value : string) : bool;
 import function TW3SE_Emit(text : string);		// one line for the bridge (TW3SE's pipe, 'events')
 
 function NeuroProbe() : CNeuroProbe
@@ -171,7 +173,6 @@ statemachine class CNeuroProbe
 	public var lastDurCheck : float;		// worn-gear check, every 2 min out of combat
 	public var lastSave, lastSaveHint : float;	// wall clock
 	public var lastAutoSave : float;
-	public var ownSave : string;			// file name of the mod's own last autosave
 	public var ownSaveDue : bool;			// a new one was asked for: AutoSaveTidy looks it up
 	public var spawnSummaryAt : float;			// when to send the after-load summary (0 = sent)
 	public var walkRemindAt : float;			// last "still heading to" reminder
@@ -4598,7 +4599,7 @@ statemachine class CNeuroProbe
 		Notify( "Game saved (quick save)" );
 	}
 
-	// Every 3 min, an autosave while nothing is going on (no fight, scene, menu, swim or damage over
+	// Every 3 min, a save while nothing is going on (no fight, scene, menu, swim or damage over
 	// time, HP over 30 %): a death then costs minutes, not the session (the first LLM session lost its
 	// loot and gear to bees). Quiet: only the script log hears about it.
 	public function AutoSaveTick()
@@ -4607,14 +4608,15 @@ statemachine class CNeuroProbe
 			|| thePlayer.IsSwimming() || thePlayer.IsDiving() || thePlayer.GetStatPercents( BCS_Vitality ) < 0.3
 			|| PassiveHurt() != "" || theGame.AreSavesLocked() )
 			return;
-		theGame.SaveGame( SGT_AutoSave, -1 );		// not the quick save: there's one, and it's the player's F5
+		// a manual save of its own, not the quick save (there's one, the player's F5) and not an autosave: the
+		// game drops the oldest autosave for every new one, which used up all of the player's (2026-12-29)
+		theGame.SaveGame( SGT_Manual, -1 );
 		lastAutoSave = WallNow();
 		ownSaveDue = true;
 		NPLog( "autosave", "asked" );
 	}
 
-	// 10 s after an autosave: the game keeps 15 and drops the oldest for each new one, so a save every
-	// 3 min would push out all of the player's. Once the new one is there, the mod's previous one goes.
+	// 10 s after that: once the new save is there, the mod's previous one goes, known by its file name.
 	public function AutoSaveTidy()
 	{
 		var saves : array< SSavegameInfo >;
@@ -4623,13 +4625,13 @@ statemachine class CNeuroProbe
 
 		ownSaveDue = false;
 		theGame.ListSavedGames( saves );
-		if( saves.Size() == 0 || saves[0].slotType != SGT_AutoSave || saves[0].filename == ownSave )
+		if( saves.Size() == 0 || saves[0].slotType != SGT_Manual || saves[0].filename == TW3SE_GetVar( "neuro_own_save" ) )
 			return;
-		last = ownSave;
-		ownSave = saves[0].filename;
+		last = TW3SE_GetVar( "neuro_own_save" );
+		TW3SE_SetVar( "neuro_own_save", saves[0].filename );
 		for( i = 1; i < saves.Size(); i += 1 )
 		{
-			if( last != "" && saves[i].filename == last && saves[i].slotType == SGT_AutoSave )
+			if( last != "" && saves[i].filename == last && saves[i].slotType == SGT_Manual )
 			{
 				theGame.DeleteSavedGame( saves[i] );
 				NPLog( "autosave", "replaced=" + last );
@@ -8756,7 +8758,7 @@ exec function neuro_resume_walk()
 	p = NeuroProbe();
 	if( !p.hasResume )
 	{
-		p.Notify( "No interrupted walk to continue (round 58)" );
+		p.Notify( "No interrupted walk to continue (round 59)" );
 		return;
 	}
 	p.hasResume = false;

@@ -103,7 +103,7 @@ Walks end with a result Neuro can act on: `ok`, or a reason such as `blocked`, `
 ## Staying alive over a long run
 
 - **Message boxes:** the game's yes/no and ok/cancel boxes would otherwise wait for a key press. Neuro gets the text and options, and the bridge makes her answer with `popup_choose(n)`.
-- **Autosave:** an autosave every 3 minutes while nothing is going on (no fight, scene, menu, swimming or damage over time, HP over 30%). The game keeps 15 autosaves, so the mod removes its own previous one each time and only ever takes up one per session. Your quick save isn't touched.
+- **Autosave:** a save every 3 minutes while nothing is going on (no fight, scene, menu, swimming or damage over time, HP over 30%). It's a manual save of the mod's own, which replaces its previous one (found by file name), so there is only ever one and your other saves aren't touched. Not a quick save, because the game has one slot for that, and not an autosave, because the game drops the oldest autosave for every new one.
 - **Dying at the same spot:** deaths within 40 m and 15 minutes of each other count as the same place, whatever killed him. From the second one she gets advice, and from the third, `load_older` loads the save before the last one in case the checkpoint itself is the trap. This is on top of the existing advice for losing to the same enemy again.
 - **Stalled quests:** if the tracked objective hasn't changed for 15 minutes, she gets ideas for moving it on (Witcher Senses, talking to people, another quest).
 
