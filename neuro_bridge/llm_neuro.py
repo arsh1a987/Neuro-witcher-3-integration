@@ -21,7 +21,8 @@ ap.add_argument("--port", type=int, default=8000,
 ap.add_argument("--model", default="", help="model id (default: the first one LM Studio serves)")
 ap.add_argument("--minutes", type=float, default=10.0, help="stop deciding after this long")
 ap.add_argument("--max-actions", type=int, default=40, help="stop deciding after this many actions")
-ap.add_argument("--settle", type=float, default=2.5, help="seconds of game messages to collect after a result")
+ap.add_argument("--settle", type=float, default=1.5,
+                help="seconds of game messages to collect after an action the game reacts to (talk, choose...)")
 ap.add_argument("--history", type=int, default=7000, help="characters of recent events in each prompt")
 ap.add_argument("--selftest", action="store_true")
 args = ap.parse_args()
@@ -34,7 +35,7 @@ SYSTEM = (
     "and do something different instead of repeating the same action with the same arguments. "
     # game rules belong in the action descriptions and game messages, which real Neuro also sees:
     # rules only in this prompt would make test sessions look better than she'll play
-    "Keep 'why' to one short sentence. /no_think"
+    "Keep 'why' under 10 words. /no_think"
 )
 
 
@@ -45,7 +46,9 @@ def outcome(ok, message, name=""):
     head = message.strip().lower()[:90]
     # the mod's refusals start with the command's own word: "talk: they're gone", "bomb: no living target 3"
     word = name.split("_")[0]
-    if word and head.startswith(word + ":"):
+    if word and (head.startswith(word + ":") or head.startswith(name + ":")):
+        return "refused"
+    if re.search(r"(nobody|no one) called", head):
         return "refused"
     if re.search(r"\b(can't|couldn't|cannot|won't|isn't possible|not while|no living|nothing to|"
                  r"is gone|got stuck|too low|didn't answer|refused)\b", head):
@@ -58,13 +61,35 @@ def outcome(ok, message, name=""):
 # While Geralt travels the runner waits instead of asking the model every few seconds (it re-targeted
 # every 7 s and never arrived). Walk messages keep the wait going; an end, a force or 45 s of silence stop it.
 WALK_START = ("Walking ", "Asking the game for the way", "Heading out the door", "Still heading to",
-              "Already on the way", "Riding ", "Following ")
-WALK_END = (" ended:", "interrupted", "Couldn't get past", "No route to", "not while Geralt", "Stopped following",
-            "Lost ", "Stuck following", "has stopped here")
+              "Already on the way", "Riding ", "Following ", "Still following")
+WALK_END = (" ended:", "interrupted", "Couldn't get past", "No route to", "not while Geralt", "Stopped",
+            "Lost ", "Stuck following", "has stopped here", "Loot sweep")
+
+
+# Actions the game answers a moment later (a scene starts, the next line plays, a load): wait --settle for
+# that. Everything else carries its answer in the result: ask again after QUICK_SETTLE. A fixed 2.5 s after
+# every result was ~40% of each 7 s action cycle.
+SLOW = {"talk", "choose", "haggle", "haggle_safe", "use", "popup_choose", "continue", "load_older", "take_notice",
+        "meditate", "fast_travel", "board", "read", "track"}
+QUICK_SETTLE = 0.4
+REFUSED_SECS = 60.0         # a refusal is about that moment (a fight, a closed shop): then it may be tried again
+# the mod asks for the same call again as a confirmation: that's the way through, not a repeat
+ASKS_AGAIN = re.compile(r"Send the same|again to go on|drop it again|anyway, \w+\(")
+
+
+def settle_after(name):
+    return args.settle if name in SLOW else min(QUICK_SETTLE, args.settle)
+
+
+def is_npc_line(text):
+    return text.startswith("[Dialogue]") or " says: " in text
 
 
 def walking_after(walking, text):
-    """Still travelling after this message? An end wins over a start in the same message."""
+    """Still travelling after this message? An end wins over a start in the same message. NPC lines
+    ("Guard says: Stopped by the gate") say nothing about Geralt's walk."""
+    if is_npc_line(text):
+        return walking
     if any(k in text for k in WALK_END):
         return False
     if any(k in text for k in WALK_START):
@@ -103,11 +128,12 @@ class Session:
         self.events = []            # recent lines for the prompt
         self.force = None           # pending actions/force data
         self.pending = {}           # action id -> (name, data, sent time)
-        self.failed_calls = {}      # exact action arguments -> refusal text
+        self.failed_calls = {}      # exact action arguments -> (refusal text, when)
         self.ids = itertools.count(1)
         self.t0 = time.time()
         self.count = 0
         self.last_result = 0.0
+        self.last_name = ""         # the last result's action: how long to let the game's messages settle
         self.walking, self.walk_heard = False, 0.0
         self.ws = None
         self.model = args.model
@@ -173,9 +199,10 @@ class Session:
         if force:
             prompt += "\n\nTHE GAME NEEDS A DECISION NOW: %s\n%s\nPick one of: %s" % (
                 force.get("query", ""), force.get("state", ""), ", ".join(sorted(names)))
+        self.failed_calls = {k: v for k, v in self.failed_calls.items() if time.time() - v[1] < REFUSED_SECS}
         if self.failed_calls:
             prompt += "\n\nDo not repeat these exact refused/rejected calls unless the relevant list has been refreshed:"
-            for (failed_name, failed_data), message in list(self.failed_calls.items())[-6:]:
+            for (failed_name, failed_data), (message, _) in list(self.failed_calls.items())[-6:]:
                 prompt += "\n- %s %s: %s" % (failed_name, failed_data, message[:180])
         prompt += "\n\nYour next action as JSON:"
         t = time.time()
@@ -194,7 +221,7 @@ class Session:
             return
         signature = action_key(name, data)
         if signature in self.failed_calls:
-            failed_message = self.failed_calls[signature]
+            failed_message = self.failed_calls[signature][0]
             correction = ("\n\nYour selected call was already refused: %s %s -> %s. "
                           "Do not repeat it. Choose a different action or a corrected id."
                           % (name, json.dumps(data, sort_keys=True), failed_message[:180]))
@@ -213,7 +240,7 @@ class Session:
                 return
             signature = action_key(name, data)
             if signature in self.failed_calls:
-                self.log("guarded_repeat", action=name, data=data, message=self.failed_calls[signature])
+                self.log("guarded_repeat", action=name, data=data, message=self.failed_calls[signature][0])
                 self.event("I was prevented from repeating a refused action with the same arguments.")
                 self.last_result = time.time()
                 return
@@ -266,10 +293,10 @@ class Session:
             msg_text = d.get("message", "") or ""
             rating = outcome(d.get("success", False), msg_text, name)
             self.track_walk(msg_text)
-            if "Send the same" in msg_text:
-                pass        # a held change of course: saying it again is the way through, not a repeat
+            if ASKS_AGAIN.search(msg_text):
+                self.failed_calls.pop(action_key(name, data), None)
             elif rating in ("refused", "rejected"):
-                self.failed_calls[action_key(name, data)] = msg_text
+                self.failed_calls[action_key(name, data)] = (msg_text, time.time())
             else:
                 self.failed_calls.pop(action_key(name, data), None)
                 if name == "inventory":
@@ -283,18 +310,21 @@ class Session:
             self.event("< %s %s: %s" % (name, rating, msg_text.replace("\n", " / ")[:600]))
             print("        -> %s: %s" % (rating, msg_text.replace("\n", " / ")[:160]), flush=True)
             self.last_result = time.time()
+            self.last_name = name
 
     def track_walk(self, text):
         was = self.walking
         self.walking = walking_after(self.walking, text)
-        if self.walking:
+        if self.walking and not is_npc_line(text) and any(k in text for k in WALK_START):
             self.walk_heard = time.time()
         if self.walking != was:
             self.log("walking", now=self.walking)
+        if was and not self.walking:
+            self.last_result = time.time()      # a walk's end is its result: settle as after the order itself
 
     async def brain(self):
         while not self.done:
-            await asyncio.sleep(0.3)
+            await asyncio.sleep(0.1)
             if self.pending or not self.ws:
                 continue
             if time.time() - self.t0 > args.minutes * 60 or self.count >= args.max_actions:
@@ -304,13 +334,14 @@ class Session:
             # travelling: wait for the walk's end, a force, or 45 s without a walk message
             if self.walking and not self.force and time.time() - self.walk_heard < 45.0:
                 continue
-            if self.force or (self.actions and time.time() - self.last_result > args.settle):
+            if self.force or (self.actions and time.time() - self.last_result > settle_after(self.last_name)):
                 await self.decide()
         self.log("end", actions=self.count, minutes=round((time.time() - self.t0) / 60, 1))
         print("session over: %d actions, log %s" % (self.count, self.path), flush=True)
 
     async def handler(self, ws):
         self.ws = ws
+        self.pending.clear()    # actions sent on an old connection get no result: waiting on them stalled for good
         print("bridge connected", flush=True)
         try:
             async for raw in ws:
@@ -338,6 +369,14 @@ def selftest():
     assert walking_after(True, "Walk to Elsa ended: ok=true, 1.2 m left") is False
     assert walking_after(True, "Walking 3 m to Elsa / Walk to Elsa ended: ok=true") is False
     assert walking_after(True, "Geralt hit by Wolf, HP 80%") is True
+    assert walking_after(True, "Stopped") is False                      # the result of stop()
+    assert walking_after(True, "Guard says: Stopped by the gate, Walking ") is True
+    assert walking_after(True, "Loot sweep done (5 containers): 3 books.") is False   # its walks end silently
+    assert walking_after(False, "Still following Mererid, 4 m ahead of Geralt (60 m so far).") is True
+    assert outcome(True, "walk_to: nobody called Mererid nearby. People here (use the id):", "walk_to") == "refused"
+    assert outcome(True, "talk: nobody called Mererid nearby.", "talk") == "refused"
+    assert outcome(True, "Talking to Barber", "talk") == "ok"
+    assert settle_after("status") < settle_after("talk") and settle_after("choose") == args.settle
     class Stub:
         pass
     s = Stub()
@@ -347,11 +386,15 @@ def selftest():
     assert s.force is not None                  # its action is still there
     Session.on_message(s, {"command": "actions/unregister", "data": {"action_names": ["tutorial_continue"]}})
     assert s.force is None                      # popup gone before the model answered: force over
+    for ask in ("walk_to: not while Geralt is still on the way (last order: a walk, 9 m left). Send the same walk_to again within 20 s",
+                "drop: [23] in the bag is Pig hide. 23 is also Container 5 m away: loot(23) opens it. To drop Pig hide anyway, drop(23) again",
+                "Careful before talking to Vesemir: ... or talk to Vesemir again to go on", "Opened the inventory: drop it again now"):
+        assert ASKS_AGAIN.search(ask), ask
+    assert not ASKS_AGAIN.search("talk: Barber won't talk right now")
     assert outcome(False, "x") == "rejected"
     assert outcome(True, "talk: they're gone", "talk_name") == "refused"
     assert outcome(True, "bomb: no living target 3, run neuro_combat first", "bomb") == "refused"
     assert outcome(True, "Walk to Container ended: ok=true, 2.4 m left", "loot") == "ok"
-    assert outcome(True, "Geralt eats Bread: HP refills slowly for a while. HP 5%", "eat") == "ok"
     assert outcome(True, "Geralt eats Bread: HP refills slowly for a while. HP 5%", "eat") == "ok"
     assert outcome(True, "gwent: no card choice is open", "gwent_pick") == "refused"
     assert outcome(True, "Walking 11 m to Elsa") == "ok"

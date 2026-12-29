@@ -94,15 +94,18 @@ function NPLogPreAttack( npc : CNewNPC, animEventName : name, animEventType : EA
 
 // ------------------------------------------------------------- hits on Geralt
 
-@wrapMethod(W3PlayerWitcher)
+// On CActor, which both Geralt's and Ciri's classes go through (Ciri's has no handler of its own).
+@wrapMethod(CActor)
 function OnTakeDamage( action : W3DamageAction )
 {
-	var attack : W3Action_Attack;
-
 	wrappedMethod( action );
+	if( this == thePlayer )
+		NPPlayerHit( action );
+}
 
-	attack = (W3Action_Attack)action;
-	if( attack || action.DealsAnyDamage() )
+function NPPlayerHit( action : W3DamageAction )
+{
+	if( (W3Action_Attack)action || action.DealsAnyDamage() )
 		NPLogHitTaken( action );
 	if( !thePlayer.IsAlive() )
 		NeuroProbe().OnGeraltDied( action.attacker );
@@ -215,6 +218,7 @@ function OnDialogSentenceSet( text : string, optional alternativeUI : bool )
 {
 	wrappedMethod( text, alternativeUI );
 	NeuroProbe().NPLog( "dialog_sentence", "text=" + NPClean( text ) );
+	NeuroProbe().Speech( "", text, true );		// conversation lines come without a speaker name
 }
 
 @wrapMethod(CR4HudModuleDialog)
@@ -234,14 +238,15 @@ function OnDialogChoiceTimeoutSet( timeOutPercent : float )
 }
 
 // ----------------------------------------------------------------- subtitles
-// id + speaker + text maps directly onto Neuro's speech/started, removal onto speech/ended.
+// Lines outside conversations (quest chatter, ambient), with the speaker's name: sent to Neuro as text
+// (Speech), the way the Skyrim integration does; neuro_speech(false) turns that off.
 
 @wrapMethod(CR4HudModuleSubtitles)
 function OnSubtitleAdded( id : int, speakerNameDisplayText : string, htmlString : string, alternativeUI : bool )
 {
 	wrappedMethod( id, speakerNameDisplayText, htmlString, alternativeUI );
-	// not sent to Neuro: she hears the game's audio (the log line is for debugging only)
 	NeuroProbe().NPLog( "subtitle_added", "id=" + IntToString( id ) + ";speaker=" + NPClean( speakerNameDisplayText ) + ";text=" + NPClean( htmlString ) );
+	NeuroProbe().Speech( speakerNameDisplayText, htmlString, theGame.IsDialogOrCutscenePlaying() );
 }
 
 @wrapMethod(CR4HudModuleSubtitles)
@@ -258,7 +263,9 @@ function AddQuestUpdate( journalQuest : CJournalQuest, isQuestUpdate : bool ) : 
 {
 	var objective : CJournalQuestObjective;
 	var objectiveText : string;
+	var isNew : bool;
 
+	isNew = thePlayer.NPQuestUnseen( journalQuest.guid );		// before the HUD marks it seen
 	wrappedMethod( journalQuest, isQuestUpdate );
 
 	objectiveText = "";
@@ -272,6 +279,7 @@ function AddQuestUpdate( journalQuest : CJournalQuest, isQuestUpdate : bool ) : 
 		";isUpdate=" + NPBool( isQuestUpdate ) +
 		";trackedObjective=" + objectiveText );
 	NeuroProbe().SaveHint( "Quest updated" );
+	NeuroProbe().QuestNotice( journalQuest, isNew );
 }
 
 @wrapMethod(CR4HudModuleJournalUpdate)
@@ -293,6 +301,19 @@ function AddItemRecivedDuringSceneUpdate( itemName : name, optional quantity : i
 {
 	wrappedMethod( itemName, quantity );
 	NeuroProbe().OnSceneItem( itemName, quantity );
+}
+
+// IsNewQuest without its side effect: it marks the quest as seen, and the HUD's own call has to stay the
+// first one (or the HUD shows "Quest updated" for a new quest).
+@addMethod(CR4Player)
+public function NPQuestUnseen( guid : CGUID ) : bool
+{
+	var i : int;
+
+	for( i = 0; i < displayedQuestsGUID.Size(); i += 1 )
+		if( displayedQuestsGUID[i] == guid )
+			return false;
+	return true;
 }
 
 // ---------------------------------------------------------------- loot window
@@ -380,6 +401,10 @@ function UpdateLocomotion()
 			probe.steerActive = false;
 			probe.steerCancelled = true;
 		}
+		// Where the game forbids sprinting (interiors, palaces) this switch means "run", and without it even
+		// a full stick only walks (1.7 m/s against 5). At a push of 0.8 or less it walks either way.
+		else if( !thePlayer.IsActionAllowed( EIAB_Sprint ) )
+			thePlayer.SetSprintToggle( probe.steerSpeed > 0.8 );
 	}
 	probe.CombatTick();
 	probe.CameraTick();

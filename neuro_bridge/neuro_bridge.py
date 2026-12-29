@@ -1,29 +1,30 @@
 """Neuro-sama <-> The Witcher 3 bridge for the modNeuroProbe mod.
 
-Neuro API (websocket, VedalAI/neuro-sdk)  <->  this script  <->  the game's debug port (rw3d protocol)
+Neuro API (websocket, VedalAI/neuro-sdk)  <->  this script  <->  the game (TW3SE's pipe)
 
 Run:
-    1. Start the game with  bin\\x64_dx12\\witcher3.exe -net -debugscripts  (the debug port, 37001).
+    1. Start the game (from Steam, no launch options). modNeuroProbe needs TW3SE (the script extender).
     2. python neuro_bridge.py         (Neuro's address: env NEURO_SDK_WS_URL, default ws://localhost:8000)
-    python neuro_bridge.py --selftest checks the packet codec and the action table offline.
+    python neuro_bridge.py --selftest checks the message codec and the action table offline.
+    python w3.py "neuro_status()"     runs one command by hand (also: reload, watch, walktest).
 
 How it works:
     - Each Neuro action is one neuro_* exec command of the mod. The argument types are read from the
       mod's own exec signatures, so the schema always matches the scripts.
-    - TW3SE is required by modNeuroProbe for TW3SE_Lua and its AI-route fallback.
-    - The debug port only returns what a command logs, so the bridge polls neuro_poll(after) about
-      once a second: new notifications (numbered, never sent twice) plus one state line
-      (player, combat, dialogue, menus...). The state picks which actions are registered.
+    - TW3SE opens \\\\.\\pipe\\tw3se: "exec <command>" runs one, "events <n>" gives the lines scripts sent
+      (TW3SE_Emit) after line n. One question per connection, so there is no connection to lose.
+    - The bridge polls neuro_poll(after): new notifications (numbered, never sent twice) plus one state
+      line (player, combat, dialogue, menus...). The state picks which actions are registered.
     - The bridge also services paused menus and prioritizes low-health recovery.
     - A command's own notifications become its action/result; everything else becomes context.
 """
-import asyncio, json, os, re, struct, sys, time
+import asyncio, json, math, os, re, sys, time
 
 GAME = "The Witcher 3"
 WS_URL = os.environ.get("NEURO_SDK_WS_URL", "ws://localhost:8000")
-W3_HOST = os.environ.get("W3_HOST", "127.0.0.1")
-W3_PORT = int(os.environ.get("W3_PORT", "37001"))
-POLL_SECS = 1.0
+PIPE = os.environ.get("W3_PIPE", r"\\.\pipe\tw3se")
+POLL_SECS = 1.0             # idle: nothing is happening that she'd need to hear about at once
+POLL_FAST_SECS = 0.3        # walking, fighting, a scene: walk ends, hits and lines reach her ~0.5 s sooner
 IDLE_FORCE_SECS = 120.0     # exploring with no action for this long: ask her what to do next
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPTS = os.environ.get("NEURO_PROBE_SCRIPTS",
@@ -139,6 +140,18 @@ def game_in_front():
     return buf.value.startswith("The Witcher 3")
 
 
+def tell_active():
+    """The game opens its pause menu when its window loses the focus, and again each time that's closed. Told
+    that it's active (WM_ACTIVATEAPP, WM_ACTIVATE, WM_SETFOCUS) it runs on behind other windows; nothing comes
+    to the front, and the keyboard and mouse stay with the window in use."""
+    if os.name == "nt":
+        import ctypes
+        user32 = ctypes.windll.user32
+        hwnd = user32.FindWindowW("W2ViewportClass", None)
+        for message, wparam in ((0x1C, 1), (0x06, 1), (0x07, 0)):
+            user32.PostMessageW(hwnd, message, wparam, 0)
+
+
 async def press_key(scan, hold=0.08):
     if os.name != "nt":
         return
@@ -155,126 +168,77 @@ async def press_key(scan, hold=0.08):
     log("pressed scan code 0x%02x" % scan)
 
 
-# ------------------------------------------------------------------ rw3d wire protocol
-# Packet: DE AD, u16 BE total length (including head, length and tail), items, BE EF.
-# Items are tagged: Int32 81 32 + i32 BE, StringUTF8 AC 08 + (81 16 + i16 BE byte count) + bytes.
-# (SpontanCombust/rusty_witcher_debugger, crates/net/src/protocol)
+# ------------------------------------------------------------------ the game's side: TW3SE's pipe
+EXEC_FAIL = "error "        # how TW3SE's answer to a refused command starts
 
-def p_utf8(s):
-    b = s.encode("utf-8")
-    return b"\xAC\x08\x81\x16" + struct.pack(">h", len(b)) + b
 
-def p_i32(v):
-    return b"\x81\x32" + struct.pack(">I", v & 0xFFFFFFFF)
+class Answer(asyncio.Protocol):
+    """Collects one answer; TW3SE closes the pipe after it."""
 
-def packet(*items):
-    body = b"".join(items)
-    return b"\xDE\xAD" + struct.pack(">H", len(body) + 6) + body + b"\xBE\xEF"
+    def __init__(self):
+        self.data, self.done = b"", asyncio.get_running_loop().create_future()
 
-def parse_items(body):
-    out, i = [], 0
-    while i < len(body):
-        tag = body[i:i + 2]
-        i += 2
-        if tag == b"\x81\x08":
-            out.append(struct.unpack(">b", body[i:i + 1])[0]); i += 1
-        elif tag == b"\x81\x16":
-            out.append(struct.unpack(">h", body[i:i + 2])[0]); i += 2
-        elif tag == b"\x81\x32":
-            out.append(struct.unpack(">i", body[i:i + 4])[0]); i += 4
-        elif tag == b"\x71\x32":
-            out.append(struct.unpack(">I", body[i:i + 4])[0]); i += 4
-        elif tag == b"\x81\x64":
-            out.append(struct.unpack(">q", body[i:i + 8])[0]); i += 8
-        elif tag == b"\xAC\x08":
-            n = struct.unpack(">h", body[i + 2:i + 4])[0]; i += 4
-            out.append(body[i:i + n].decode("utf-8", "surrogateescape")); i += n
-        elif tag == b"\x9C\x16":
-            n = struct.unpack(">h", body[i + 2:i + 4])[0]; i += 4
-            out.append(body[i:i + 2 * n].decode("utf-16-be", "replace")); i += 2 * n
-        else:
-            out.append(tag)     # unknown tag: keep the bytes, like rw3d does
-    return out
+    def data_received(self, data):
+        self.data += data
 
-MAGIC1, MAGIC2 = 0x12345678, 0x81160008
-EXEC_OK = "Spam: Command executed without errors"
-EXEC_FAIL = "Warn: Failed to process command"
+    def connection_lost(self, exc):
+        if not self.done.done():
+            self.done.set_result(self.data)
 
 
 class Game:
-    """One debug-port connection; exec() is serialised so replies match requests in order."""
+    """Runs console commands and returns the lines the scripts sent meanwhile, one command at a time."""
 
     def __init__(self):
-        self.reader = self.writer = None
         self.lock = asyncio.Lock()
-        self.replies = asyncio.Queue()
-        self.task = None
+        self.seq = 0            # the last script line read
+        self.up = False
 
-    @property
-    def up(self):
-        return self.writer is not None
+    async def ask(self, line, timeout):
+        """One question to TW3SE. OSError when the game isn't running, TimeoutError when it's busy."""
+        async def talk():
+            transport, answer = await asyncio.get_running_loop().create_pipe_connection(Answer, PIPE)
+            try:
+                transport.write(line.encode("utf-8", "surrogateescape") + b"\n")
+                return (await answer.done).decode("utf-8", "surrogateescape").rstrip("\n")
+            finally:
+                transport.close()
+        return await asyncio.wait_for(talk(), timeout)
+
+    async def lines(self, timeout=3.0):
+        """The script lines since the last read (an answer holds ~3800 bytes: ask until it's empty)."""
+        out = []
+        while True:
+            head, _, body = (await self.ask("events %d" % self.seq, timeout)).partition("\n")
+            self.seq = int(head.split()[1])
+            if " lost " in head:
+                log("script lines lost:", head)
+            if not body:
+                return out
+            out += body.split("\n")
 
     async def connect(self):
-        self.reader, self.writer = await asyncio.wait_for(asyncio.open_connection(W3_HOST, W3_PORT), 3)
-        for ns in ("Config", "Remote", "ScriptCompiler", "ScriptDebugger", "ScriptProfiler", "scripts", "Utility"):
-            self.writer.write(packet(p_utf8("BIND"), p_utf8(ns)))
-        await self.writer.drain()
-        self.replies = asyncio.Queue()
-        self.task = asyncio.create_task(self.read_loop())
-
-    async def read_loop(self):
-        try:
-            while True:
-                head = await self.reader.readexactly(4)
-                if head[:2] != b"\xDE\xAD":
-                    raise ConnectionError("bad packet head")
-                n = struct.unpack(">H", head[2:])[0]
-                rest = await self.reader.readexactly(n - 4)
-                if rest[-2:] != b"\xBE\xEF":
-                    raise ConnectionError("bad packet tail")
-                items = parse_items(rest[:-2])
-                if len(items) >= 3 and items[0] == MAGIC1 and (items[1] & 0xFFFFFFFF) == MAGIC2:
-                    await self.replies.put(items[2] if isinstance(items[2], str) else "")
-        except Exception as e:
-            log("game connection lost:", e)
-        finally:
-            self.close()
-
-    def close(self):
-        if self.writer:
-            try:
-                self.writer.close()
-            except Exception:
-                pass
-        self.reader = self.writer = None
-        self.replies.put_nowait(None)   # wakes a waiting exec
-
-    async def reload(self):
-        """Recompile the scripts. On 5.02 a fresh game drops all script log output until a hot
-        reload (seen in testing); the debug-port replies are this bridge's only way to read it."""
-        async with self.lock:
-            if self.up:
-                self.writer.write(packet(p_utf8("scripts"), p_utf8("reload")))
-                await self.writer.drain()
+        """From now on: older lines are old news. Raises OSError while the game isn't running."""
+        self.seq = int((await self.ask("events", 3.0)).split()[1])
+        self.up = True
 
     async def exec(self, cmd, timeout=10.0):
-        """Run one console command. Returns its log text, or None if the game didn't answer."""
+        """Run one console command. Returns the script lines it caused, an EXEC_FAIL answer, or None if the
+        game didn't answer (closed, or loading)."""
         async with self.lock:
             if not self.up:
                 return None
-            while not self.replies.empty():
-                self.replies.get_nowait()
-            self.writer.write(packet(p_utf8("Remote"), p_i32(MAGIC1), p_i32(MAGIC2), p_utf8(cmd)))
-            await self.writer.drain()
             try:
-                return await asyncio.wait_for(self.replies.get(), timeout)
+                answer = await self.ask("exec " + cmd.replace("\n", " ").replace("\r", " "), timeout)
+                if answer.startswith(EXEC_FAIL):
+                    return answer
+                return "\n".join(await self.lines())
             except asyncio.TimeoutError:
-                task = self.task
-                log("game command timed out; reconnecting to discard any late reply:", cmd[:100])
-                self.close()
-                if task and task is not asyncio.current_task():
-                    await task
-                return None
+                log("the game didn't answer in %.0f s:" % timeout, cmd[:100])
+            except OSError as e:
+                log("game connection lost:", e)
+                self.up = False
+            return None
 
 
 # ------------------------------------------------------------------ actions
@@ -284,7 +248,7 @@ class Game:
 # P a game message box waiting for an answer.
 SIGNS = ["igni", "aard", "quen", "yrden", "axii"]
 DIRS = ["left", "right", "forward", "back"]
-STYLES = ["auto", "direct", "road", "explore"]
+STYLES = ["auto", "explore"]
 STANCES = ["aggressive", "defensive", "signs"]
 FACTIONS = ["northern", "nilfgaard", "scoiatael", "monsters", "skellige"]
 ROWS = ["close", "ranged", "siege"]
@@ -299,7 +263,7 @@ ACTIONS = {
     "walk_to": ("E", "Walk to something: an id from nearby, or a name (the nearest whose name contains it, e.g. merchant).", {}, ""),
     "walk_ahead": ("E", "Walk straight ahead (metres optional).", {}, ""),
     "places": ("E", "List map places nearby (villages, camps, caves) as p<number>. Use the number with go.", {}, ""),
-    "go": ("E", "Travel to place p<id> from places. rs: auto, direct, road or explore (optional).", {"rs": STYLES}, ""),
+    "go": ("E", "Travel to place p<id> from places. rs: explore = swimming is fine (optional).", {"rs": STYLES}, ""),
     "explore": ("E", "Walk to the nearest place on the map not visited yet.", {}, ""),
     "stop": ("ECL", "Stop walking, fighting or whatever you are doing.", {}, ""),
     "escape_hazard": ("ECT", "Run away from the nearest beehive while bee-swarm damage is active.", {}, "g"),
@@ -345,6 +309,7 @@ ACTIONS = {
     # character (exploring or in a menu)
     "inventory": ("EMSST", "List items: gear, alchemy, ingredients, junk, books, all, or part of a name.", {}, "g"),
     "equip": ("EM", "Equip item id from inventory.", {}, "g"),
+    "equip_best": ("EM", "Put on the best gear Geralt can wear in every slot (swords, armor, gloves, trousers, boots, crossbow) at once.", {}, "g"),
     "drop": ("EM", "Drop item id (qty optional).", {}, "g"),
     "repair": ("EMS", "Repair item id with a repair kit.", {}, "g"),
     "skills": ("EM", "Skill points, slots and skills you can learn.", {}, "g"),
@@ -417,7 +382,12 @@ ACTIONS = {
 }
 FORCE_LOUD = ("Time is held", "Timed choice", "was defeated", "Geralt died", "Ciri died", "Level up",
               "Reminder:", "Tutorial:", "Combat started", "Combat over", "winds up an attack", "LOW HP",
-              "switched to Ciri", "Back to Geralt", "New alchemy formula", "Received ")
+              "switched to Ciri", "Back to Geralt", "New alchemy formula", "Received ", "Quest failed")
+
+
+def is_npc_line(t):
+    """NPC speech (mod Speech()): never loud, whatever the NPC happens to say."""
+    return t.startswith("[Dialogue]") or " says: " in t
 
 
 def read_signatures(folder):
@@ -493,6 +463,8 @@ def command(entry, name, data):
                 raise ValueError("%s must be a whole number" % pn)
             args.append(str(int(float(v))))
         elif pt == "float":
+            if not math.isfinite(float(v)):
+                raise ValueError("%s must be a number" % pn)     # "inf" can't be parsed by the console
             args.append(repr(float(v)))
         elif pt == "bool":
             if isinstance(v, str):
@@ -513,6 +485,13 @@ def clean(text):
     text = text.replace("<br>", "\n")
     text = re.sub(r"<[^>]+>", "", text)
     return re.sub(r"\bneuro_", "", text).strip()
+
+
+def poll_secs(st):
+    """Poll fast while something is going on (a walk, a fight, a scene), slowly when Geralt stands idle."""
+    busy = (st.get("task", "NeuroProbe_Idle") != "NeuroProbe_Idle"
+            or any(st.get(k) == "true" for k in ("combat", "threat", "scene", "choices")))
+    return POLL_FAST_SECS if busy else POLL_SECS
 
 
 def situation(st):
@@ -601,8 +580,9 @@ class Bridge:
         self.change = None                  # (name and args, time) of a held change of course
         self.jprev, self.jpos_at = {}, 0.0  # last journaled state, and when position was last written
         self.turn = asyncio.Lock()          # a command and the polls that collect its output
-        self.reloaded = 0.0
         self.menu_tick_error_at = 0.0
+        self.in_front = True                # was the game's window in front at the last look
+        self.unfocused_at = 0.0             # when it stopped being, for the pause menu that opens then
         self.neuro_generation = 0
 
     def reset_forces(self):
@@ -635,10 +615,10 @@ class Bridge:
                 if blen(self.part) >= total:
                     new.append(clean(unescape(self.part)))
                     self.last_seq, self.part_seq, self.part = seq, 0, ""
-            elif len(parts) >= 5 and parts[2] == "dbg":
-                self.dbg.append("|".join(parts[3:]))
             elif len(parts) >= 4 and parts[2] == "state":
                 state = dict(kv.split("=", 1) for kv in "|".join(parts[3:]).split(",") if "=" in kv)
+            elif len(parts) >= 4 and parts[2] not in ("out", "notify", "subtitle_removed"):
+                self.dbg.append("|".join(parts[1:]))       # routes, hits, snags...: for the journal only
         more = bool(state) and int(state.get("out", "0") or 0) > len(new)
         return new, state, more
 
@@ -650,14 +630,7 @@ class Bridge:
             if reply is None:
                 break
             if reply.startswith(EXEC_FAIL):
-                log("neuro_poll failed: the mod's scripts didn't compile, or the game is loading")
-                break
-            if reply.startswith(EXEC_OK):
-                # the command ran but logged nothing: script logging is off until a hot reload
-                if time.time() - self.reloaded > 600:
-                    self.reloaded = time.time()
-                    log("no script log output: hot-reloading the scripts once (takes a minute)")
-                    await self.game.reload()
+                log("neuro_poll failed (the mod isn't loaded, or its scripts didn't compile):", reply[:120])
                 break
             new, s, more = self.notes(reply)
             for d in self.dbg:
@@ -675,11 +648,23 @@ class Bridge:
                 break
         return got, st
 
+    async def run_unfocused(self, front, st):
+        """Keep the game going when its window isn't in front. A pause menu the player opened stays."""
+        if self.in_front and not front:
+            if not st.get("menu", "none").startswith("CommonIngameMenu"):
+                self.unfocused_at = time.time()
+            tell_active()
+        elif not front and time.time() - self.unfocused_at < 5 and st.get("menu", "none").startswith("CommonIngameMenu"):
+            log("the game paused because its window lost the focus: going on")
+            tell_active()
+            await self.game.exec("neuro_close_menu()")
+        self.in_front = front
+
     async def poll(self):
         async with self.turn:
             new, st = await self.drain()
         if new:
-            await self.context("\n".join(new), silent=not any(k in t for t in new for k in FORCE_LOUD))
+            await self.context("\n".join(new), silent=not any(k in t for t in new if not is_npc_line(t) for k in FORCE_LOUD))
         if st:
             await self.on_state(st, new)
 
@@ -843,7 +828,7 @@ class Bridge:
             if not self.game.up:
                 try:
                     await self.game.connect()
-                    log("connected to the game on port", W3_PORT)
+                    log("connected to the game")
                     # start from now: the probe's backlog is old news to Neuro
                     self.last_seq, self.part_seq, self.part = 0, 0, ""
                     self.state = {}
@@ -853,12 +838,20 @@ class Bridge:
                         self.last_seq, self.part_seq, self.part = int(st["seq"]), 0, ""
                     await self.game.exec("neuro_quests()")
                 except Exception as e:
-                    log("game connection:", e)
-                    await self.unregister_all("The game isn't running or its debug port is closed.")
+                    if type(e) is not FileNotFoundError or self.registered:     # no pipe: the game isn't started yet
+                        log("game connection:", e)
+                    self.game.up = False
+                    await self.unregister_all("The game isn't running.")
                     await asyncio.sleep(3)
                     continue
-            await self.poll()
-            await asyncio.sleep(POLL_SECS)
+            try:
+                if os.name == "nt":
+                    await self.run_unfocused(game_in_front(), self.state)
+                await self.poll()
+            except Exception as e:      # whatever went wrong: start over instead of ending the bridge
+                log("poll failed:", e)
+                self.game.up = False
+            await asyncio.sleep(poll_secs(self.state))
 
     async def menu_tick_loop(self):
         while True:
@@ -955,18 +948,24 @@ class Bridge:
         async with self.turn:
             if generation is not None and generation != self.neuro_generation:
                 return
-            reply = await self.game.exec(cmd)
-            new, st = ([], None) if reply is None or reply.startswith(EXEC_FAIL) else await self.drain()
+            try:
+                reply = await self.game.exec(cmd)
+                new, st = ([], None) if reply is None or reply.startswith(EXEC_FAIL) else await self.drain()
+            except Exception as e:      # she waits for a result whatever happened here
+                log("action failed:", name, repr(e))
+                reply, new, st = None, [], None
         if generation is not None and generation != self.neuro_generation:
             return
         if reply is None:
             return await self.result(aid, True, "The game didn't answer (loading?). Try again in a moment.")
         if reply.startswith(EXEC_FAIL):
-            return await self.result(aid, False, "The game refused the command (its scripts may be broken).")
+            return await self.result(aid, False, "The game refused the command (the mod isn't loaded, or its scripts are broken).")
         # success means "the game ran it"; refusals come back as text, so a force isn't retried in a loop
         journal("action", id=aid, name=name, args=args, cmd=cmd, ms=round((time.time() - t0) * 1000))
         msg = "\n".join(new) or "Done."
         self.last_call, note = repeat_note(self.last_call, (name, cmd), msg)
+        if name == "choose":
+            note = ""       # every menu is new ("Done." each time); the mod marks repeated options [Asked before]
         await self.result(aid, True, msg + note)
         cap = caption(msg)
         if cap:
@@ -1046,16 +1045,10 @@ class Bridge:
 # ------------------------------------------------------------------ self-test
 
 def selftest():
-    # byte layouts from rw3d's own source and tests
-    assert packet(p_utf8("BIND"), p_utf8("Remote")).hex() == "dead001cac0881160004" + b"BIND".hex() + "ac0881160006" + b"Remote".hex() + "beef"
-    assert len(p_utf8("Gaderypoluki")) == 18
-    pk = packet(p_utf8("Remote"), p_i32(MAGIC1), p_i32(MAGIC2), p_utf8("neuro_poll(3)"))
-    assert struct.unpack(">H", pk[2:4])[0] == len(pk)
-    assert parse_items(pk[4:-2]) == ["Remote", MAGIC1, MAGIC2 - (1 << 32), "neuro_poll(3)"]
     cat = build_catalog(read_signatures(SCRIPTS))
     assert command(cat["sign"], "sign", {"sign": "Igni"}) == "neuro_sign(igni)"
     assert command(cat["go"], "go", {"id": 3}) == "neuro_go(3)"
-    assert command(cat["go"], "go", {"id": 3, "rs": "road"}) == "neuro_go(3, road)"
+    assert command(cat["go"], "go", {"id": 3, "rs": "explore"}) == "neuro_go(3, explore)"
     assert command(cat["walk_to"], "walk_to", {"target": 'the "merchant\'s"'}) == 'neuro_walk_to("the merchants")'
     assert command(cat["talk"], "talk", {"target": 12}) == 'neuro_talk("12")'
     riding = {"alive": "true", "player": "geralt", "horse": "true", "swim": "false", "signpost": "false"}
@@ -1064,6 +1057,13 @@ def selftest():
     w = wanted(cat, dict(riding, horse="false", signpost="true"))
     assert "mount" in w and "dismount" not in w and "fast_travel" in w, w
     assert command(cat["attack"], "attack", {"id": 2, "heavy": True}) == "neuro_attack(2, true)"
+    assert command(cat["walk_ahead"], "walk_ahead", {"metres": 5}) == "neuro_walk_ahead(5.0)"
+    for bad in ("inf", "nan"):
+        try:
+            command(cat["walk_ahead"], "walk_ahead", {"metres": bad})
+            raise AssertionError("accepted %r" % bad)
+        except ValueError:
+            pass
     for bad in ({}, {"id": 1.5}):
         try:
             command(cat["loot"], "loot", bad)
@@ -1170,7 +1170,7 @@ def selftest():
     global JOURNAL
     import io
     d = Bridge(cat)
-    d.notes("NEURO|5|dbg|4.5|snag|wp=3;why=wall|x")
+    d.notes("NEURO|4.5|snag|wp=3;why=wall|x\nNEURO|4.6|notify|7|Hi")
     assert d.dbg == ["4.5|snag|wp=3;why=wall|x"], d.dbg
     JOURNAL = io.StringIO()
     d.journal_state({"alive": "true", "hp": "0.81", "task": "NeuroProbe_Walk", "pos": "1 2 3"})
@@ -1195,7 +1195,55 @@ def selftest():
         await t.on_action({"id": "3", "name": "walk_to", "data": '{"target": "5"}'})    # idle: goes at once
         assert "not while" not in t.ws.messages[-1]["data"]["message"]
     asyncio.run(travel_tests())
+
+    async def pipe_tests():
+        g = Game()
+        assert await g.exec("neuro_status()") is None               # not connected
+        g.up, asked = True, []
+        answers = {"exec a": "ok 1", "events 0": "seq 2\nNEURO|1|x|1\nNEURO|1|x|2", "events 2": "seq 2",
+                   "exec b": "error 1 of 1 failed: b"}
+        async def ask(line, timeout):
+            asked.append(line)
+            return answers[line]
+        g.ask = ask
+        assert await g.exec("a") == "NEURO|1|x|1\nNEURO|1|x|2" and g.seq == 2, asked
+        assert (await g.exec("b")).startswith(EXEC_FAIL)
+        async def gone(line, timeout):
+            raise FileNotFoundError("no pipe")
+        g.ask = gone
+        assert await g.exec("a") is None and not g.up               # the game closed: start over
+        f = Bridge(cat)
+        f.ws, f.registered, f.game.up = CaptureWS(), set(cat), True
+        async def boom(cmd, timeout=10.0):
+            raise RuntimeError("anything")
+        f.game.exec = boom
+        await f.on_action({"id": "9", "name": "status", "data": "{}"})
+        assert [m["data"]["id"] for m in f.ws.messages if m["command"] == "action/result"] == ["9"]
+    asyncio.run(pipe_tests())
+
+    async def focus_tests():
+        global tell_active
+        real, told = tell_active, []
+        tell_active = lambda: told.append(1)
+        try:
+            for before, closes in (("none", 1), ("CommonIngameMenu/IngameMenu", 0)):    # Esc before Alt+Tab: stays
+                f, ran = Bridge(cat), []
+                async def run(cmd, timeout=10.0):
+                    ran.append(cmd)
+                f.game.exec = run
+                await f.run_unfocused(True, {"menu": before})
+                await f.run_unfocused(False, {"menu": before})
+                await f.run_unfocused(False, {"menu": "CommonIngameMenu/IngameMenu"})
+                assert ran == ["neuro_close_menu()"] * closes, (before, ran)
+            assert told
+        finally:
+            tell_active = real
+    asyncio.run(focus_tests())
     assert shot_reason("Geralt hit by Wolf, HP 80%") == ""
+    assert poll_secs({"task": "NeuroProbe_Walk"}) == POLL_FAST_SECS and poll_secs({"combat": "true"}) == POLL_FAST_SECS
+    assert poll_secs({"task": "NeuroProbe_Idle", "combat": "false"}) == POLL_SECS and poll_secs({}) == POLL_SECS
+    assert is_npc_line("Guard says: the beast was defeated") and is_npc_line("[Dialogue] Received your letter")
+    assert not is_npc_line("Wolf was defeated") and not is_npc_line("Received 30 crowns")
     assert caption("Walking 11 m to Elsa<br>On the way: x") == "Walking 11 m to Elsa"
     assert caption("Inventory (gear):\n[0] Sword") == "" and caption("Done.") == ""
     assert caption("82: Vesemir 11m [Working]") == "" and caption("[3] Swallow: can brew") == ""
@@ -1230,8 +1278,8 @@ if __name__ == "__main__":
         SHOT_DIR = os.path.join(HERE, "logs", "shots")
         os.makedirs(SHOT_DIR, exist_ok=True)
         JOURNAL = open(os.path.join(HERE, "logs", time.strftime("bridge_%Y%m%d_%H%M%S.jsonl")), "a", encoding="utf-8")
-        journal("start", actions=len(cat), neuro=WS_URL, game="%s:%d" % (W3_HOST, W3_PORT), shots=SHOTS)
-        log("%d actions, Neuro at %s, game at %s:%d" % (len(cat), WS_URL, W3_HOST, W3_PORT))
+        journal("start", actions=len(cat), neuro=WS_URL, game=PIPE, shots=SHOTS)
+        log("%d actions, Neuro at %s, game at %s" % (len(cat), WS_URL, PIPE))
         try:
             asyncio.run(Bridge(cat).run())
         except KeyboardInterrupt:

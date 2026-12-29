@@ -1058,18 +1058,6 @@ function NPGwentLines( p : CNeuroProbe, s : NPGwentSnap ) : array< string >
 	return lines;
 }
 
-function NPGwentGraveUnits( s : NPGwentSnap ) : int
-{
-	var i, n : int;
-
-	for( i = 0; i < s.grave.Size(); i += 1 )
-	{
-		if( NPGwentIsUnitCard( s.grave[i] ) && !NPGwentHas( s.grave[i], 128 ) )
-			n += 1;
-	}
-	return n;
-}
-
 // One tactical nudge for Neuro's turn (h numbers match the hand readout).
 function NPGwentHint( s : NPGwentSnap ) : string
 {

@@ -94,6 +94,13 @@ exec function neuro_inventory( optional filter : name )
 	NeuroProbe().Notify( NeuroProbe().InventoryText( f ) );
 }
 
+exec function neuro_equip_best()
+{
+	if( NeuroProbe().CiriCant( "Equipping" ) )
+		return;
+	NeuroProbe().EquipBest();
+}
+
 exec function neuro_equip( id : int )
 {
 	if( NeuroProbe().CiriCant( "Equipping" ) )
@@ -256,7 +263,7 @@ exec function neuro_track( id : int )
 	NeuroProbe().TrackQuest( id );
 }
 
-// neuro_follow_quest() or neuro_follow_quest(road | direct | explore)
+// neuro_follow_quest() or neuro_follow_quest(explore)
 exec function neuro_follow_quest( optional rs : name )
 {
 	var p : CNeuroProbe;
@@ -382,6 +389,20 @@ exec function neuro_menu_tick()
 	NeuroProbe().MenuTick();
 }
 
+exec function neuro_menu_debug()
+{
+	var p : CNeuroProbe;
+	var root : CR4Menu;
+	var nm : string;
+
+	p = NeuroProbe();
+	root = theGame.GetGuiManager().GetRootMenu();
+	nm = "none";
+	if( root )
+		nm = NameToString( root.GetMenuName() );
+	theGame.GetGuiManager().ShowNotification( "root=" + nm + " since=" + FloatToString( p.menuSince ) + " act=" + FloatToString( p.lastActivity ) + " wall=" + FloatToString( p.WallNow() ) + " secs=" + FloatToString( p.menuWatchSecs ) + " off=" + NPBool( p.menuWatchOff ), 15000 );
+}
+
 // Press "Continue" on the tutorial on screen (Neuro got its text when it appeared).
 exec function neuro_tutorial_continue()
 {
@@ -416,50 +437,6 @@ function CreateTutorialHint( optional showAnimation : bool )
 }
 
 // ------------------------------------------------------------------ map, waypoints, fast travel
-
-// What the map shows around Geralt: quest objective, places, waypoints. Opens the map for chat.
-exec function neuro_map( optional range : float )
-{
-	var r : float;
-
-	r = range;
-	if( r <= 0 )
-		r = 600.0;
-	NeuroProbe().Notify( NeuroProbe().MapText( r ) );
-	NeuroProbe().ShowMenu( 'map' );
-}
-
-// Waypoint on place p<n> from neuro_map / neuro_places.
-exec function neuro_waypoint( id : int )
-{
-	NeuroProbe().WaypointAtPlace( id );
-}
-
-// Waypoint <metres> away: neuro_waypoint_dir(200, northeast)
-exec function neuro_waypoint_dir( metres : float, dir : name )
-{
-	NeuroProbe().WaypointToward( metres, dir );
-}
-
-exec function neuro_waypoints()
-{
-	NeuroProbe().Notify( NeuroProbe().WaypointsText() );
-}
-
-exec function neuro_remove_waypoint( id : int )
-{
-	NeuroProbe().RemoveWaypoint( id );
-}
-
-exec function neuro_go_waypoint( id : int, optional rs : name )
-{
-	var p : CNeuroProbe;
-
-	p = NeuroProbe();
-	if( rs != '' )
-		p.nextStyle = p.StyleOf( rs ) + 1;
-	p.GoWaypoint( id );
-}
 
 exec function neuro_signposts()
 {

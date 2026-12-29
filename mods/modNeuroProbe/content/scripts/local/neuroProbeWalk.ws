@@ -1,6 +1,18 @@
-// Neuro probe: walking. The walk state (routes: the hidden guide, the grid planner, the direct
-// short-walk check) and Follow, which steers Geralt along a route. Split out of neuroProbe.ws so the
+// Neuro probe: walking. The walk state (routes: the game's own through NativeWalk, the grid planner as
+// the fallback, straight for a few metres) and Follow, which steers Geralt along a route. Split out of neuroProbe.ws so the
 // pathfinding can be read and changed on its own; CNeuroProbe and its other states stay there.
+
+// A wall (house, fence, rock) between two spots: a physics ray at chest height, which passes over
+// tables and benches. The navmesh line test failed all round Vesemir at his table (furniture), the
+// ray tells inside the tavern (clear) from outside its wall (hit).
+function WallBetween( a : Vector, b : Vector ) : bool
+{
+	var hit, normal : Vector;
+
+	a.Z += 1.5;
+	b.Z += 1.5;
+	return theGame.GetWorld().StaticTrace( a, b, hit, normal );
+}
 
 // Route A: the actor's own latent move, as vanilla does in witcherBed.ws and
 // approachInteraction.ws.
@@ -41,11 +53,8 @@ state NeuroProbe_Walk in CNeuroProbe
 		parent.swimWarned = false;
 		parent.failReason = "";
 		parent.routeSource = "direct";
-		guideFails.Clear();
-		guideWhy = "";
-		escaped = false;
-		doorTried = false;
 		WatchdogReset();
+		PauseGuide( true );
 		// callers set walkEntity / lootTarget / walkStyle right after starting the walk
 		SleepOneFrame();
 		if( parent.walkRange > 0 && !parent.walkEntity && !parent.lootTarget && !parent.talkTarget
@@ -61,17 +70,13 @@ state NeuroProbe_Walk in CNeuroProbe
 		}
 		parent.WalkPin( goal, false );		// a pin a cut-short walk left behind
 		parent.WalkPin( goal, true );
-		// long trips: the guide route (via PathWalk, in hops) covers any length; the road walker only
-		// on request (travel style 2)
-		if( parent.walkRange > 0 && parent.walkStyle == 2 && !parent.walkEntity )
-			ok = RoadWalk( goal, parent.walkRange );
-		else if( parent.walkRange > 0 )
+		if( parent.walkRange > 0 )
 			ok = PathWalk( goal, parent.walkRange );
 		else
 			ok = TryWalk( goal );
 		// the planner gave up near the goal (fences, carts, props): try the game's own steering
 		// around obstacles for the last stretch before calling it unreachable
-		if( !ok && parent.walkRange > 0 && !parent.steerCancelled && !parent.walkEntity
+		if( !ok && parent.walkRange > 0 && !parent.steerCancelled && !parent.walkEntity && parent.failReason != "no_route"
 			&& VecDistance2D( thePlayer.GetWorldPosition(), goal ) < 40.0 )
 		{
 			ok = AvoidWalk( goal, parent.walkRange );
@@ -84,8 +89,8 @@ state NeuroProbe_Walk in CNeuroProbe
 		while( !ok && climbs < 4 && parent.walkRange > 0 && !parent.steerCancelled && !parent.walkEntity )
 		{
 			me = thePlayer.GetWorldPosition();
-			if( VecDistance2D( me, goal ) > 40.0 || goal.Z < me.Z + 1.0 )
-				break;
+			if( VecDistance2D( me, goal ) > 40.0 || goal.Z < me.Z + 1.0 || ( parent.failReason == "no_route" && goal.Z > me.Z + 3.5 ) )
+				break;		// (a storey up isn't a ledge)
 			climbs += 1;
 			climbed = ClimbUp( goal );		// a latent call can't sit inside an if condition
 			if( !climbed )
@@ -123,10 +128,11 @@ state NeuroProbe_Walk in CNeuroProbe
 			parent.failReason = "interrupted";
 		else if( !ok && parent.failReason == "" )
 			parent.failReason = "blocked";
-		if( ok )
-			parent.Notify( "Walk to " + parent.walkLabel + " ended: ok=true, " + FloatToStringPrec( dist, 1 ) + " m left (route: " + parent.routeSource + GuideWhyText() + ")." + parent.AroundText() );
-		else
-			parent.Notify( "Walk to " + parent.walkLabel + " ended: ok=false, reason=" + parent.failReason + ", " + FloatToStringPrec( dist, 1 ) + " m left (route: " + parent.routeSource + GuideWhyText() + ")" );
+		// a sweep's own walks: its summary at the end says it all (each walk end gave her the turn back)
+		if( ok && !parent.sweepOn )
+			parent.Notify( "Walk to " + parent.walkLabel + " ended: ok=true, " + FloatToStringPrec( dist, 1 ) + " m left (route: " + parent.routeSource + ")." + parent.AroundText() );
+		else if( !parent.sweepOn )
+			parent.Notify( "Walk to " + parent.walkLabel + " ended: ok=false, reason=" + parent.failReason + ", " + FloatToStringPrec( dist, 1 ) + " m left (route: " + parent.routeSource + ")." + parent.ObjectivePointer() );
 		if( ok )
 		{
 			parent.lastWalkFailed = false;
@@ -192,19 +198,30 @@ state NeuroProbe_Walk in CNeuroProbe
 		var i, k, aim, side, look : int;
 		var pos : Vector;
 		var t0, sinceBetter, d, best, reach, limit, firstRecovery, left, right, pauseUntil, pauseFrom : float;
+		var d3, lastBestAt, turnError : float;
+		var yieldR : int;
+		var isDoor, isLadder : array< bool >;
+		var hadEntity, rerouteNow, climbed, endsAtEntity : bool;
+		var goalActor : CActor;
+		var ladders : array< CGameplayEntity >;
 		var epos : Vector;
 		var ok, done, triedDoor, vaulted : bool;
 		var door : CDoorComponent;
 		var recoveries, snagWp, snagsHere : int;
 		var whiskerMin, carrotReach, smoothYaw, adv, yieldSpent : float;
-		var yieldWp, slowTicks, zWp : int;
+		var yieldWp, zWp : int;
 		var zHigh : float;
 		var now, prevPos : Vector;
 		var avoidDir, avoidWant, carrot : Vector;
 		var snapYaw : bool;
+		var tickAt, dt, slowFor, turnAhead, carrotMax : float;
+		var pts : string;
+		var sprintNow : bool;
 
 		if( path.Size() == 0 )
 			return true;
+		dt = 0.05;
+		tickAt = parent.Now();
 		world = theGame.GetWorld();
 		t0 = parent.Now();
 		best = 100000.0;
@@ -221,7 +238,31 @@ state NeuroProbe_Walk in CNeuroProbe
 			look = 8;
 			reach = 2.5;
 		}
+		pts = "";
+		for( k = 0; k < path.Size() && k < 40; k += 1 )
+			pts += FloatToStringPrec( path[k].X, 1 ) + " " + FloatToStringPrec( path[k].Y, 1 ) + " " + FloatToStringPrec( path[k].Z, 1 ) + ",";
+		parent.NPLog( "follow", "route=" + parent.routeSource + ";pts=" + pts );		// for navtrace.py's map
 		FindDoors( 60.0 );
+		// what each route point is, worked out once: a doorway (step onto it, no whiskers), or the foot or
+		// top of a ladder the route goes up or down (NPTakeLadder there)
+		FindGameplayEntitiesInRange( ladders, thePlayer, 80.0, 30, '', 0, NULL, 'W3LadderInteraction' );
+		for( k = 0; k < path.Size(); k += 1 )
+		{
+			isDoor.PushBack( NearDoor( path[k] ) );
+			isLadder.PushBack( false );
+			if( k + 1 < path.Size() && AbsF( path[k + 1].Z - path[k].Z ) > 2.0 )
+				for( aim = 0; aim < ladders.Size(); aim += 1 )
+					if( VecDistance2D( ladders[aim].GetWorldPosition(), path[k] ) < 2.5 )
+						isLadder[k] = true;
+		}
+		aim = 0;
+		if( parent.walkEntity )
+			hadEntity = true;
+		// only a route that ends at the person follows them when they move (a door step or a dead-end step
+		// ends elsewhere on purpose: it declared "replan" at once and he never reached the door)
+		if( hadEntity && VecDistance2D( path[ path.Size() - 1 ], parent.walkEntity.GetWorldPosition() ) < 4.0 )
+			endsAtEntity = true;
+		lastBestAt = parent.Now();
 		whiskerMin = 1.4;
 		snagWp = -1;
 		snapYaw = true;
@@ -231,22 +272,20 @@ state NeuroProbe_Walk in CNeuroProbe
 		parent.steerActive = true;
 		while( !done )
 		{
-			// a cutscene or dialogue took over (the game moves Geralt itself; seen in the Kaer Morhen
-			// opening): stand by, then go on from wherever it left him, with the clock and the stuck
-			// checks starting fresh
-			if( theGame.IsDialogOrCutscenePlaying() )
+			// scenes, menus, a fight, the real stick (NPMoveYield): after a pause he goes on from wherever
+			// it left him, with the clock and the progress checks starting fresh
+			pauseFrom = parent.Now();
+			yieldR = NPMoveYield( parent );
+			if( yieldR == 2 )
+				break;
+			if( yieldR == 1 )
 			{
-				parent.steerSpeed = 0;
-				pauseFrom = parent.Now();
-				while( theGame.IsDialogOrCutscenePlaying() && !parent.steerCancelled )
-				{
-					WatchdogFeed();
-					Sleep( 0.25 );
-				}
 				t0 += parent.Now() - pauseFrom;
 				best = 100000.0;
 				sinceBetter = 0;
+				lastBestAt = parent.Now();
 				prevPos = thePlayer.GetWorldPosition();
+				WatchdogFeed();
 				parent.steerActive = true;
 			}
 			// a person walking about: track them, but only on a path that ends at them (the door and
@@ -255,8 +294,24 @@ state NeuroProbe_Walk in CNeuroProbe
 			if( parent.walkEntity )
 			{
 				epos = parent.walkEntity.GetWorldPosition();
+				goalActor = (CActor)parent.walkEntity;
+				if( goalActor && !goalActor.IsAlive() )
+				{
+					parent.failReason = "target_lost";
+					break;
+				}
 				if( VecDistance2D( path[ path.Size() - 1 ], epos ) < 4.0 && AbsF( pos.Z - epos.Z ) <= 1.2 && !WallBetween( pos, epos ) )
 					path[ path.Size() - 1 ] = epos;
+				else if( endsAtEntity && VecDistance2D( path[ path.Size() - 1 ], epos ) > 5.0 )
+				{
+					parent.failReason = "replan";		// they walked off: a new route to where they are now
+					break;
+				}
+			}
+			else if( hadEntity )
+			{
+				parent.failReason = "target_lost";
+				break;
 			}
 			pos = thePlayer.GetWorldPosition();
 			d = VecDistance2D( pos, path[i] );
@@ -267,7 +322,7 @@ state NeuroProbe_Walk in CNeuroProbe
 			reach = ClampF( whiskerMin * 0.4, 0.35, 1.2 );
 			if( thePlayer.IsUsingHorse() )
 				reach = 2.5;
-			else if( NearDoor( path[i] ) )
+			else if( isDoor[i] )
 				reach = 0.35;
 			if( i == path.Size() - 1 && Reached( pos, path[i], range ) )
 			{
@@ -278,7 +333,20 @@ state NeuroProbe_Walk in CNeuroProbe
 			{
 				i += 1;
 				best = 100000.0;
+				lastBestAt = parent.Now();
 				carrotReach = 0;
+			}
+			else if( isLadder[i] && VecDistance2D( pos, path[i] ) < 2.5 && i + 1 < path.Size() )
+			{
+				// the route goes up or down a ladder here: mount and climb it (NPTakeLadder)
+				isLadder[i] = false;
+				climbed = NPTakeLadder( parent, path[i + 1], path[i + 1].Z > pos.Z );
+				parent.steerActive = true;
+				if( climbed )
+					i += 1;
+				best = 100000.0;
+				lastBestAt = parent.Now();
+				snapYaw = true;
 			}
 			else if( !parent.steerActive )
 			{
@@ -299,17 +367,18 @@ state NeuroProbe_Walk in CNeuroProbe
 				aim = i;
 				// heading for a doorway point: step onto it first, no skipping past (he went diagonally
 				// through the frame from outside once the doorway point became the target)
-				for( k = i + 1; k < path.Size() && k <= i + look && !NearDoor( path[i] ); k += 1 )
+				for( k = i + 1; k < path.Size() && k <= i + look && !isDoor[i] && !isLadder[i]; k += 1 )
 				{
 					if( ( world.NavigationLineTest( pos, path[k], 0.4 ) || ( thePlayer.IsSwimming() && parent.IsDeepWater( path[k] ) ) ) && !NearStuckLine( pos, path[k] ) )
 						aim = k;
-					if( NearDoor( path[k] ) )
-						break;		// a doorway point is aimed at, never skipped: no diagonal through a frame
+					if( isDoor[k] || isLadder[k] )
+						break;		// a doorway or ladder point is aimed at, never skipped
 				}
 				if( aim > i )
 				{
 					i = aim;
 					best = 100000.0;
+					lastBestAt = parent.Now();
 					d = VecDistance2D( pos, path[i] );
 					carrotReach = 0;
 				}
@@ -318,10 +387,13 @@ state NeuroProbe_Walk in CNeuroProbe
 				// wide line to that point is clear (else straight at the corner, as before); never at a
 				// doorway or for the last point
 				carrotReach = 0;
-				if( i < path.Size() - 1 && !NearDoor( path[i] ) && !NearDoor( path[i + 1] ) && !thePlayer.IsUsingHorse() && !thePlayer.IsSwimming()
+				if( i < path.Size() - 1 && !isDoor[i] && !isDoor[i + 1] && !thePlayer.IsUsingHorse() && !thePlayer.IsSwimming()
 					&& Slope( pos, path[i] ) <= 0.45 && Slope( path[i], path[i + 1] ) <= 0.45 )
 				{
-					adv = MinF( 1.5, 0.5 * VecDistance2D( path[i], path[i + 1] ) );
+					carrotMax = 1.5;
+					if( sprintNow )
+						carrotMax = 3.0;		// at sprint pace a 1.5 m carrot came too late for the turn
+					adv = MinF( carrotMax, 0.5 * VecDistance2D( path[i], path[i + 1] ) );
 					carrot = path[i] + VecNormalize2D( path[i + 1] - path[i] ) * adv;
 					if( adv > 0.3 && world.NavigationLineTest( pos, carrot, 0.45 ) && !NearStuckLine( pos, carrot ) && !ActorOnLine( pos, carrot, 0.75 ) )
 					{
@@ -330,29 +402,33 @@ state NeuroProbe_Walk in CNeuroProbe
 					}
 				}
 				// whiskers (A.1): slide along stalls, railings and walls before touching them; not at a
-				// doorway point (the guide's line runs through the middle of the frame already)
-				if( !thePlayer.IsUsingHorse() && !thePlayer.IsSwimming() && !NearDoor( path[i] ) )
+				// doorway point (the route runs through the middle of the frame already)
+				if( !thePlayer.IsUsingHorse() && !thePlayer.IsSwimming() && !isDoor[i] )
 					parent.steerHeading = Whiskers( parent.steerHeading, whiskerMin );
 				// the engine's own navmesh avoidance for knee-high clutter (barrels, benches, cart shafts)
 				// the chest-height whiskers pass over; not at doorways or right before a tight corner
-				if( parent.navAvoid && !thePlayer.IsUsingHorse() && !thePlayer.IsSwimming() && !NearDoor( path[i] ) && d > 1.8 )
+				if( parent.navAvoid && !thePlayer.IsUsingHorse() && !thePlayer.IsSwimming() && !isDoor[i] && d > 1.8 )
 				{
 					avoidDir = VecFromHeading( parent.steerHeading );
 					avoidWant = avoidDir;
 					thePlayer.GetMovingAgentComponent().AdjustRequestedMovementDirectionNavMesh( avoidDir, 2.5, 90.0, 10, 4, avoidWant );
 					parent.steerHeading = VecHeading( avoidDir );
 				}
-				// smoothing: 100 ms time constant on the 0.1 s tick (alpha 0.632), so whisker/avoidance
+				// smoothing: 100 ms time constant whatever the tick (alpha dt/(dt+0.058)), so whisker/avoidance
 				// flicker is damped; snaps at doorways, on turns over 110 deg and after a recovery move
-				if( snapYaw || NearDoor( path[i] ) || AbsF( AngleDistance( parent.steerHeading, smoothYaw ) ) > 110.0 )
+				if( snapYaw || isDoor[i] || AbsF( AngleDistance( parent.steerHeading, smoothYaw ) ) > 110.0 )
 					smoothYaw = parent.steerHeading;
 				else
-					smoothYaw = AngleNormalize( smoothYaw + 0.632 * AngleDistance( parent.steerHeading, smoothYaw ) );
+					smoothYaw = AngleNormalize( smoothYaw + dt / ( dt + 0.058 ) * AngleDistance( parent.steerHeading, smoothYaw ) );
 				snapYaw = false;
 				parent.steerHeading = smoothYaw;
 				parent.steerSpeed = 1.0;
 				if( i == path.Size() - 1 && d < 2.5 )
 					parent.steerSpeed = 0.6;
+				// slow into sharp turns (his body still facing the old way): never below a walk (0.6)
+				turnError = AbsF( AngleDistance( parent.steerHeading, thePlayer.GetHeading() ) );
+				if( parent.steerSpeed > 0.6 && !thePlayer.IsUsingHorse() )
+					parent.steerSpeed = MaxF( 0.6, parent.steerSpeed * ClampF( 1.3 - turnError / 100.0, 0.6, 1.0 ) );	// full speed up to 30 deg off
 				// someone in the doorway ahead: wait for them (up to 1 s per doorway point) instead of
 				// pushing in; after that, on through, the bodies slide past each other
 				if( i != yieldWp )
@@ -360,20 +436,30 @@ state NeuroProbe_Walk in CNeuroProbe
 					yieldWp = i;
 					yieldSpent = 0;
 				}
-				if( NearDoor( path[i] ) && d < 3.0 && yieldSpent < 1.0 && ActorNear( path[i], 1.5 ) )
+				if( isDoor[i] && d < 3.0 && yieldSpent < 1.0 && ActorNear( path[i], 1.5 ) )
 				{
 					parent.steerSpeed = 0;
-					yieldSpent += 0.1;
+					yieldSpent += dt;
 				}
 				// the route steps up a ledge right ahead (engine routes use NPC climb spots): let
 				// the game's climb take it, at walking pace so it climbs rather than vaults
 				parent.climbOK = path[i].Z > pos.Z + 0.9 && VecDistance2D( pos, path[i] ) < 3.0 && !thePlayer.IsUsingHorse();
 				if( parent.climbOK )
 					parent.steerSpeed = 0.6;
-				// sprint on long open stretches (free outside combat), run near corners and the goal
-				thePlayer.SetSprintToggle( d > 10.0 && !thePlayer.IsInCombat() && !thePlayer.IsSwimming() && !thePlayer.IsInInterior() );
-				// ease off within 4 m of a doorway corner: run, not sprint, through door frames
-				if( d < 4.0 && NearDoor( path[i] ) && parent.steerSpeed > 0.75 )
+				// sprint on every leg over 5 m (free outside combat), indoors too: palace walks ran the whole way;
+				// run near corners, door frames and the goal
+				// slow down BEFORE a turn, not in it (he has momentum): no sprint within 8 m of a corner over
+				// 35 deg or of the goal, slower in the last 1.5 m before one over 70 deg
+				turnAhead = 0;
+				if( i < path.Size() - 1 )
+					turnAhead = AbsF( AngleDistance( VecHeading( path[i + 1] - path[i] ), VecHeading( path[i] - pos ) ) );
+				sprintNow = d > 5.0 && turnError <= 20.0 && !thePlayer.IsInCombat() && !thePlayer.IsSwimming()
+					&& !( i < path.Size() - 1 && turnAhead > 35.0 && d < 8.0 ) && !( i == path.Size() - 1 && d < 7.0 );
+				thePlayer.SetSprintToggle( sprintNow );
+				if( i < path.Size() - 1 && turnAhead > 70.0 && d < 1.5 && parent.steerSpeed > 0.8 && !isDoor[i] )
+					parent.steerSpeed = 0.8;
+				// walk the last step to a doorway corner, run (not sprint) up to it
+				if( d < 1.5 && isDoor[i] && parent.steerSpeed > 0.75 )
 					parent.steerSpeed = 0.75;
 				// a closed door in front: open it before he reaches it, and hold still while the leaf
 				// swings (walking into it slid him off the leaf into the jamb)
@@ -385,7 +471,9 @@ state NeuroProbe_Walk in CNeuroProbe
 				}
 				if( parent.Now() < pauseUntil )
 					parent.steerSpeed = 0;
-				Sleep( 0.1 );
+				Sleep( 0.05 );
+				dt = ClampF( parent.Now() - tickAt, 0.01, 0.25 );
+				tickAt = parent.Now();
 				if( Watchdog() )
 					done = true;
 				now = thePlayer.GetWorldPosition();
@@ -407,16 +495,16 @@ state NeuroProbe_Walk in CNeuroProbe
 				}
 				// 4. pushing on but barely moving for 0.3 s (not while waiting at a door) with something
 				// low in front and clear at chest height (a fence, a low wall): vault now
-				if( parent.steerSpeed > 0.5 && VecDistance2D( now, prevPos ) < 0.1 )
-					slowTicks += 1;
+				if( parent.steerSpeed > 0.5 && VecDistance2D( now, prevPos ) < dt )		// under 1 m/s
+					slowFor += dt;
 				else
-					slowTicks = 0;
+					slowFor = 0;
 				prevPos = now;
-				if( !done && slowTicks >= 3 && !vaulted && parent.Now() >= pauseUntil
+				if( !done && slowFor >= 0.3 && !vaulted && parent.Now() >= pauseUntil
 					&& RayHitDist( parent.steerHeading, 0.45, 1.1 ) < 1.1 && RayHitDist( parent.steerHeading, 1.35, 1.1 ) >= 1.1 )
 				{
 					vaulted = true;
-					slowTicks = 0;
+					slowFor = 0;
 					parent.climbOK = true;
 					parent.steerSpeed = 1.0;
 					Sleep( 1.0 );
@@ -424,21 +512,36 @@ state NeuroProbe_Walk in CNeuroProbe
 					snapYaw = true;
 				}
 
-				// stuck = not getting closer to the corner (sliding along a wall still "moves")
-				d = VecDistance2D( thePlayer.GetWorldPosition(), path[i] );
-				if( d < best - 0.3 )
+				// stuck = not getting closer to the corner, in 3D (sliding along a wall still "moves", and
+				// circling under a corner a level up stays 2D-close)
+				d3 = VecDistance( thePlayer.GetWorldPosition(), path[i] );
+				if( d3 < best - 0.5 )
 				{
-					best = d;
+					best = d3;
 					sinceBetter = 0;
+					lastBestAt = parent.Now();
 				}
 				else
-					sinceBetter += 0.1;
+					sinceBetter += dt;
+				// backstop: 8 s without getting closer, whatever the recoveries did
+				if( !done && parent.Now() - lastBestAt > 8.0 )
+				{
+					parent.Notify( "Not getting closer: looking for another way" );
+					parent.failReason = "blocked";
+					done = true;
+				}
 
-				if( sinceBetter >= 1.5 && !done )
+				// at the goal but for a table or the chest's own body: near enough (PathWalk allows the same metre)
+				if( sinceBetter >= 0.6 && !done && i == path.Size() - 1 && Reached( thePlayer.GetWorldPosition(), path[i], range + 1.0 ) )
+				{
+					ok = true;
+					done = true;
+				}
+				if( sinceBetter >= 1.0 && !done )
 				{
 					Snag( path, i );
 					// recover and carry on along the same route; give up only after 3 tries in 5 s
-					// (a single snag used to throw the whole guide route away for the planner)
+					// (a single snag used to throw the whole route away)
 					if( recoveries == 0 || parent.Now() - firstRecovery > 5.0 )
 					{
 						recoveries = 0;
@@ -456,6 +559,9 @@ state NeuroProbe_Walk in CNeuroProbe
 					}
 					if( snagsHere >= 5 )
 						recoveries = 4;
+					// the 2nd snag on the same corner: a fresh engine route from here (cheap now) instead
+					// of more sidesteps; at most every 5 s so a crowd doesn't make it thrash
+					rerouteNow = snagsHere >= 2 && parent.Now() - parent.lastRerouteAt > 5.0;
 					door = parent.FindDoorToward( path[i] );
 					if( !door && parent.foundLocked && VecDistance2D( parent.lockedDoorPos, thePlayer.GetWorldPosition() ) <= 3.0 )
 						recoveries = 4;		// a locked door in the way: no use retrying it
@@ -468,8 +574,9 @@ state NeuroProbe_Walk in CNeuroProbe
 						parent.steerSpeed = 0;
 						Sleep( 1.0 );
 					}
-					else if( recoveries > 3 )
+					else if( recoveries > 3 || rerouteNow )
 					{
+						parent.lastRerouteAt = parent.Now();
 						// the spot just ahead is impassable whatever the navmesh says: the re-plan goes
 						// another way instead of the same one
 						parent.RememberStuckSpot( thePlayer.GetWorldPosition() + VecNormalize2D( path[i] - thePlayer.GetWorldPosition() ) * 0.8 );
@@ -501,7 +608,7 @@ state NeuroProbe_Walk in CNeuroProbe
 						left = RayHitDist( VecHeading( path[i] - thePlayer.GetWorldPosition() ) + 65.0, 1.35, 1.5 );
 						right = RayHitDist( VecHeading( path[i] - thePlayer.GetWorldPosition() ) - 65.0, 1.35, 1.5 );
 						// at a doorway the rays see an open gap either way: alternate sides to find the frame's centre
-						if( NearDoor( path[i] ) )
+						if( isDoor[i] )
 							side = -side;
 						else
 						{
@@ -511,7 +618,7 @@ state NeuroProbe_Walk in CNeuroProbe
 						}
 						parent.steerHeading = VecHeading( path[i] - thePlayer.GetWorldPosition() ) + 65.0 * side;
 						parent.steerSpeed = 1.0;
-						if( NearDoor( path[i] ) )
+						if( isDoor[i] )
 							Sleep( 0.4 );		// short at a doorway: a full step overshoots into the other jamb
 						else
 							Sleep( 0.7 );
@@ -534,14 +641,29 @@ state NeuroProbe_Walk in CNeuroProbe
 	// Symmetric hits (both jambs of a door) cancel out, so doorways are walked straight through.
 	function Whiskers( heading : float, out minDist : float ) : float
 	{
-		var a, dd, push : float;
-		var k : int;
+		var a, dd, push, along : float;
+		var k, j : int;
+		var people : array< CActor >;
+		var me, v, dir : Vector;
 
 		minDist = 1.4;
+		people = ActorsAround( 2.5 );
+		me = thePlayer.GetWorldPosition();
 		for( k = -2; k <= 2; k += 1 )
 		{
 			a = 30.0 * (float)k;
 			dd = RayHitDist( heading + a, 1.35, 1.4 );
+			// people count as walls too (static rays don't see them), except the one he's walking to
+			dir = VecFromHeading( heading + a );
+			for( j = 0; j < people.Size(); j += 1 )
+			{
+				if( people[j] == (CActor)parent.walkEntity )
+					continue;
+				v = people[j].GetWorldPosition() - me;
+				along = v.X * dir.X + v.Y * dir.Y;
+				if( along > 0 && along < 1.4 && AbsF( v.X * dir.Y - v.Y * dir.X ) < 0.5 && AbsF( v.Z ) < 1.5 )
+					dd = MinF( dd, MaxF( 0.1, along - 0.4 ) );
+			}
 			if( dd < minDist )
 				minDist = dd;
 			if( k != 0 && dd < 1.4 )
@@ -611,7 +733,7 @@ state NeuroProbe_Walk in CNeuroProbe
 		return AbsF( b.Z - a.Z ) / MaxF( VecDistance2D( a, b ), 0.1 );
 	}
 
-	// People and animals (not Geralt, not the hidden guide) within range of Geralt.
+	// People and animals (not Geralt) within range of Geralt.
 	function ActorsAround( range : float ) : array< CActor >
 	{
 		var all, res : array< CActor >;
@@ -668,7 +790,7 @@ state NeuroProbe_Walk in CNeuroProbe
 		return false;
 	}
 
-	// One line per snag, for finding out what Geralt catches on (script log).
+	// One line per snag, for finding out what Geralt catches on (Notify only with neuro_snag_log(true)).
 	function Snag( path : array< Vector >, i : int )
 	{
 		var me, door : Vector;
@@ -713,6 +835,8 @@ state NeuroProbe_Walk in CNeuroProbe
 		else
 			text += ", no actor within 2.5 m";
 		parent.NPLog( "snag", text );
+		if( parent.snagLog )
+			parent.Notify( text );
 	}
 
 	// At the goal: within range AND no wall in between. A plain distance check counted the back wall
@@ -722,21 +846,17 @@ state NeuroProbe_Walk in CNeuroProbe
 		// a person: within 3.2 m with no wall counts (benches and tables round them stop the last steps)
 		if( parent.walkEntity && range < 3.2 )
 			range = 3.2;
+		// a container: within reach of the loot window (2.5 m); at 1.6 he circled tables and shelves for 30 s
+		if( parent.lootTarget && range < 2.4 )
+			range = 2.4;
+		if( parent.lootTarget && AbsF( pos.Z - goal.Z ) >= 1.8 )
+			return false;		// the loot window doesn't open from there (SameFloor)
 		if( VecDistance2D( pos, goal ) > range || AbsF( pos.Z - goal.Z ) > 3.0 )
 			return false;
+		// a container: the ray stops short of it, or it hits the chest or shelf itself
+		if( parent.lootTarget && VecDistance2D( pos, goal ) > 0.9 )
+			return VecDistance2D( pos, goal ) <= 2.0 || !WallBetween( pos, goal + VecNormalize2D( pos - goal ) * 0.8 );
 		return VecDistance2D( pos, goal ) <= 2.0 || !WallBetween( pos, goal );
-	}
-
-	// A wall (house, fence, rock) between two spots: a physics ray at chest height, which passes over
-	// tables and benches. The navmesh line test failed all round Vesemir at his table (furniture), the
-	// ray tells inside the tavern (clear) from outside its wall (hit).
-	function WallBetween( a : Vector, b : Vector ) : bool
-	{
-		var hit, normal : Vector;
-
-		a.Z += 1.5;
-		b.Z += 1.5;
-		return theGame.GetWorld().StaticTrace( a, b, hit, normal );
 	}
 
 	// walk_ahead and other short direct walks: a one-corner route.
@@ -763,6 +883,7 @@ state NeuroProbe_Walk in CNeuroProbe
 		var ok : bool;
 		var ladders : int;
 		var laddered : bool;
+		var hopFrom : Vector;
 
 		world = theGame.GetWorld();
 		parent.planPartialOK = true;
@@ -782,9 +903,20 @@ state NeuroProbe_Walk in CNeuroProbe
 			}
 			goal.Z = z;
 			before = VecDistance2D( me, goal );
+			hopFrom = thePlayer.GetWorldPosition();
 			ok = WalkRoute( goal, range );
+			// as near as any route gets (the same 1-leg route was planned up to 25 times in one frame)
+			if( ok && VecDistance( thePlayer.GetWorldPosition(), hopFrom ) < 0.3 )
+				break;
+			if( !ok && parent.failReason == "replan" && parent.walkEntity )
+			{
+				parent.failReason = "";
+				ok = true;
+				hops += 1;
+				continue;		// the loop's top takes their new position
+			}
 			// no way on this level to a goal a level up or down: a ladder there, then ask again (twice
-			// at most); the guide may try the goal again from the new level
+			// at most), then the goal again from the new level
 			me = thePlayer.GetWorldPosition();
 			if( !ok && parent.failReason == "no_route" && !parent.steerCancelled && ladders < 2 && AbsF( goal.Z - me.Z ) > 2.0 )
 			{
@@ -795,7 +927,6 @@ state NeuroProbe_Walk in CNeuroProbe
 				{
 					parent.Notify( "Took a ladder toward " + parent.walkLabel + ": asking for the way again" );
 					parent.failReason = "";
-					guideFails.Clear();
 					ok = true;
 					continue;
 				}
@@ -812,94 +943,6 @@ state NeuroProbe_Walk in CNeuroProbe
 		if( parent.walkEntity )
 			goal = parent.walkEntity.GetWorldPosition();
 		return Reached( thePlayer.GetWorldPosition(), goal, range + 1.5 );
-	}
-
-	// One planned route: try the planner modes in order and follow it. When stuck, re-plan once
-	// from where Geralt stands (the new route avoids what blocked him only if the navmesh knows
-	// about it, but a fresh start point often gets round a corner he snagged on).
-	// Long trips: follow roads toward the goal (the horse's own road query), steer around obstacles
-	// off-road (the horse's avoidance), stay out of deep water unless exploring. Every 4 s without
-	// real progress, plan and walk one leg with the grid planner. The last 35 m: the normal route (guide,
-	// then planner) via PathWalk. Only on travel style "road": on the 175 m test it took 71 s against
-	// ~60 s for guide hops.
-	latent function RoadWalk( goal : Vector, range : float ) : bool
-	{
-		var mac : CMovingAgentComponent;
-		var me, desired, dir : Vector;
-		var onRoad, roadTold, ok : bool;
-		var spent, sinceCheck, lastD, d, roadOff : float;
-
-		mac = thePlayer.GetMovingAgentComponent();
-		lastD = VecDistance2D( thePlayer.GetWorldPosition(), goal );
-		while( !parent.steerCancelled && spent < 900.0 )
-		{
-			me = thePlayer.GetWorldPosition();
-			d = VecDistance2D( me, goal );
-			if( d < 35.0 )
-				break;
-			desired = VecNormalize2D( goal - me );
-			dir = desired;
-			onRoad = false;
-			if( roadOff <= 0 )
-				onRoad = mac.StartRoadFollowing( 5.0, 60.0, 25.0, dir );
-			// a road that turns away from the goal is no help
-			if( onRoad && AbsF( AngleDistance( VecHeading( dir ), VecHeading( desired ) ) ) > 100.0 )
-			{
-				onRoad = false;
-				roadOff = 8.0;
-				mac.ResetRoadFollowing();
-				dir = desired;
-			}
-			if( onRoad && !roadTold )
-			{
-				roadTold = true;
-				parent.Notify( "Following the road toward " + parent.walkLabel );
-			}
-			if( !onRoad )
-				mac.AdjustRequestedMovementDirectionNavMesh( dir, 5.0, 90.0, 10, 6, desired );
-			// deep water ahead and not exploring: let the planner find the dry way (it prices water)
-			if( parent.walkStyle != 3 && !thePlayer.IsSwimming() && parent.IsDeepWater( me + dir * 4.0 ) )
-			{
-				Leg( goal, range );
-				roadOff = 6.0;
-				lastD = VecDistance2D( thePlayer.GetWorldPosition(), goal );
-				sinceCheck = 0;
-				spent += 5.0;	// a planner that fails at once must not loop here forever
-			}
-			else
-			{
-			parent.steerHeading = VecHeading( dir );
-			parent.steerSpeed = 1.0;
-			parent.steerActive = true;
-			thePlayer.SetSprintToggle( !thePlayer.IsInCombat() && !thePlayer.IsSwimming() );
-			Sleep( 0.2 );
-			spent += 0.2;
-			sinceCheck += 0.2;
-			roadOff -= 0.2;
-			if( !parent.steerActive )
-				parent.steerCancelled = true;	// the real stick took over
-			if( sinceCheck >= 4.0 )
-			{
-				sinceCheck = 0;
-				d = VecDistance2D( thePlayer.GetWorldPosition(), goal );
-				if( lastD - d < 3.0 )
-				{
-					// stuck or the road winds away: one planned leg, then off-road for a bit
-					Leg( goal, range );
-					roadOff = 6.0;
-				}
-				lastD = VecDistance2D( thePlayer.GetWorldPosition(), goal );
-			}
-			}
-		}
-		parent.steerActive = false;
-		parent.steerSpeed = 0;
-		thePlayer.SetSprintToggle( false );
-		mac.ResetRoadFollowing();
-		if( parent.steerCancelled )
-			return false;
-		ok = PathWalk( goal, range );	// 'return latentCall()' doesn't compile
-		return ok;
 	}
 
 	// Short stretch by steering only, with the game's navmesh avoidance bending the direction
@@ -956,12 +999,16 @@ state NeuroProbe_Walk in CNeuroProbe
 	{
 		var me : Vector;
 		var z0, spent : float;
+		var yieldR : int;
 
 		me = thePlayer.GetWorldPosition();
 		z0 = me.Z;
 		parent.climbOK = true;
 		while( spent < 4.0 && !parent.steerCancelled )
 		{
+			yieldR = NPMoveYield( parent );
+			if( yieldR == 2 )
+				break;
 			me = thePlayer.GetWorldPosition();
 			parent.steerHeading = VecHeading( goal - me );
 			parent.steerSpeed = 0.6;		// walking: the climb aims for the top of the ledge, not a vault
@@ -981,292 +1028,8 @@ state NeuroProbe_Walk in CNeuroProbe
 		return true;
 	}
 
-	// One planned leg toward the goal (partial routes allowed), used to get unstuck on long trips.
-	latent function Leg( goal : Vector, range : float ) : bool
-	{
-		var ok : bool;
-
-		parent.steerActive = false;
-		parent.planPartialOK = true;
-		ok = WalkRoute( goal, range );
-		parent.planPartialOK = false;
-		return ok;
-	}
-
-	// The engine's own navmesh route through TW3SE (tested 2026-11-29): a hidden Nilfgaardian squire
-	// (a template with an AI of its own) spawned at the goal follows Geralt, the one AI move the game
-	// runs for a script-spawned NPC (point moves and other follow targets are ignored), and its
-	// footsteps reversed are the way there, round fences and through doors. It walks ~2 m/s, so goals
-	// past 90 m go in 80 m hops (partial). False when it stalls (no way through) or TW3SE fails.
-	latent function GuideRoute( goal : Vector, out path : array< Vector > ) : bool
-	{
-		var me, aim, p : Vector;
-		var trail, raw, cands : array< Vector >;
-		var r, ringWait : float;
-		var ci, k : int;
-		var exact0, nearDoor : bool;
-		var near : array< CGameplayEntity >;
-		var reply, a, b, c, rest, speed : string;
-		var spent, still, limit, d, best, lost, apart : float;
-		var i, join : int;
-		var tried : bool;
-		var mac : CMovingAgentComponent;
-		var world : CWorld;
-		var dir, desired : Vector;
-		var instant : array< Vector >;
-		var helpers, won : int;
-
-		path.Clear();
-		guideWhy = "";
-		me = thePlayer.GetWorldPosition();
-		aim = goal;
-		// already failed for this goal in this walk (fallback hops and climb retries land here again)
-		for( i = 0; i < guideFails.Size(); i += 1 )
-			if( VecDistance2D( guideFails[i], goal ) < 3.0 )
-				return false;
-		parent.lastPlanPartial = VecDistance2D( me, goal ) > 120.0;
-		if( parent.lastPlanPartial )
-			aim = me + VecNormalize2D( goal - me ) * 110.0;
-		aim = parent.SnapToWalkable( aim );		// TW3SE's safe_spot found nothing at some quest pins
-		// Where the guide starts: not on the goal itself (goals are often people: a quest pin sits on
-		// Vesemir, and a guide inside someone's capsule never moves), and not in the pocket of navmesh
-		// that the furniture round a table leaves. Candidates on rings 1.5, 2.5 and 3.5 m out, toward
-		// Geralt first, each with no wall to the goal (never on Geralt's side of a house wall) and at the
-		// goal's height (not snapped onto a stall counter, a cart or a roof).
-		cands.Clear();
-		// open ground (nobody standing on the goal): the exact spot first, given 0.8 s
-		FindGameplayEntitiesCloseToPoint( near, aim, 1.0, 3, '', 0, NULL, 'CActor' );
-		exact0 = near.Size() == 0;
-		if( exact0 )
-			cands.PushBack( aim );
-		if( !parent.lastPlanPartial && VecDistance2D( me, aim ) > 2.0 )
-		{
-			for( r = 1.5; r < 4.0; r += 1.0 )
-			{
-				for( i = 0; i < 8; i += 1 )
-				{
-					p = aim + VecFromHeading( VecHeading( me - aim ) + 45.0 * (float)i ) * r;
-					if( cands.Size() < 5 && theGame.GetWorld().NavigationFindSafeSpot( p, 0.5, 1.0, dir )
-						&& AbsF( dir.Z - p.Z ) <= 1.2 && VecDistance2D( dir, aim ) > 0.8
-						&& !WallBetween( dir, aim ) && !NearAny( cands, dir, 0.7 ) )
-						cands.PushBack( dir );
-				}
-			}
-			// then out of a stall pocket (Bram's cart, crates and fence: the chest-height ray passes over
-			// them, the navmesh doesn't): 5.5 and 8 m out toward Geralt. Behind a house wall (Vesemir)
-			// these fail the wall check and drop out.
-			for( r = 5.5; r < 9.0; r += 2.5 )
-			{
-				for( i = -1; i <= 1; i += 1 )
-				{
-					p = aim + VecFromHeading( VecHeading( me - aim ) + 45.0 * (float)i ) * r;
-					if( VecDistance2D( me, aim ) > r + 2.0 && theGame.GetWorld().NavigationFindSafeSpot( p, 0.5, 1.5, dir )
-						&& AbsF( dir.Z - p.Z ) <= 1.2 && !WallBetween( dir, aim ) && !NearAny( cands, dir, 1.0 ) )
-						cands.PushBack( dir );
-				}
-			}
-		}
-		if( cands.Size() == 0 )
-			cands.PushBack( aim );
-		ci = 0;
-		aim = cands[0];
-		// 3.0x walks the guide 4.1 m/s instead of 1.55 (measured on open ground; 2.2x: 3.6); near
-		// doors it clipped door frames and stalled, so 1.0x when it starts near a door (Geralt being
-		// indoors doesn't matter: waiting at a door, that kept a guide from 30 m out at walking pace)
-		FindDoors( 150.0 );
-		for( k = 0; k < doorPos.Size(); k += 1 )
-			if( VecDistance2D( doorPos[k], aim ) < 12.0 )
-				nearDoor = true;
-		speed = "3.0";
-		if( nearDoor )
-			speed = "1.0";
-		// '/' in the template path becomes '\' in Lua: a backslash in a script string is an escape.
-		// One guide is kept between walks (parked by GuideGone): a teleported guide sets off at once,
-		// a fresh spawn stands ~5 s before its AI starts. It goes exactly to aim (already on the navmesh):
-		// TW3SE's safe_spot moved goals out of the tavern.
-		reply = TW3SE_Lua( "local s = {X = " + FloatToStringPrec( aim.X, 2 ) + ", Y = " + FloatToStringPrec( aim.Y, 2 ) + ", Z = " + FloatToStringPrec( aim.Z, 2 ) + ", W = 1}; local how = 'kept'; "
-			+ "if NG and w3.valid(NG) then NG:Teleport(s) else how = 'fresh'; "
-			+ "NG = w3.spawn(('characters/npc_entities/crowd_npc/nilfgaard_soldier/nilfgaard_squire_lvl2.w2ent'):gsub('/', string.char(92)), s); if not NG then return 'nospawn' end; "
-			+ "w3.ai.set_attitude(NG, 'friendly'); w3.ai.immortal(NG, true); w3.ai.set_group(NG, 'animals_peacefull'); NG:SetVisibility(false); "
-			+ "end; "
-			+ "if NGID then pcall(function() w3.ai.cancel(NG, NGID) end) end; NGID = w3.ai.follow(NG, {run = true, teleport = false, distance = 1.5}); return 'ok ' .. how" );
-		if( StrBeginsWith( reply, "ok" ) == false )
-		{
-			guideWhy = "no spawn";
-			parent.NPLog( "guide", "start=" + reply );
-			GuideGone();
-			return false;
-		}
-		// a kept guide sets off at once, so a spot it doesn't leave within 1.5 s is a dead pocket;
-		// a fresh one needs its ~5 s AI start first
-		ringWait = 1.5;
-		if( reply == "ok fresh" )
-			ringWait = 4.0;
-		// two helpers on the last two spots (the outer ones, out of furniture pockets) at the same time:
-		// the first engine path that reaches Geralt wins, instead of trying the spots one by one
-		for( k = 1; k <= 2; k += 1 )
-			if( cands.Size() - k > 0 && TW3SE_Lua( NPGuideLua( "NG" + IntToString( k + 1 ), cands[ cands.Size() - k ], true ) ) == "ok" )
-				helpers = k;
-		parent.Notify( "Asking the game for the way to " + parent.walkLabel );
-		limit = 20.0 + VecDistance2D( me, aim ) * 1.5;
-		mac = thePlayer.GetMovingAgentComponent();
-		world = theGame.GetWorld();
-		join = -1;
-		best = 100000.0;
-		while( join < 0 && guideWhy == "" && !parent.steerCancelled )
-		{
-			Sleep( 0.25 );
-			spent += 0.25;
-			for( k = 1; k <= helpers && won == 0; k += 1 )
-			{
-				if( ReadGuidePath( instant, "NG" + IntToString( k + 1 ) ) && GuideEndsHere( instant ) )
-					won = k;
-				else
-					instant.Clear();
-			}
-			if( won > 0 )
-				break;
-			if( !parent.steerActive && tried )
-				parent.steerCancelled = true;	// the real stick took over
-			reply = TW3SE_Lua( "if not NG then return '' end; local p = NG:GetWorldPosition(); return string.format('%.2f %.2f %.2f', p.X, p.Y, p.Z)" );
-			if( !StrSplitFirst( reply, " ", a, rest ) || !StrSplitFirst( rest, " ", b, c ) )
-			{
-				guideWhy = "lost";
-				break;
-			}
-			p = Vector( StringToFloat( a ), StringToFloat( b ), StringToFloat( c ), 1.0 );
-			// hasn't set off from this spot (a pocket among furniture): try the next spot
-			if( trail.Size() <= 1 && ci + 1 < cands.Size() && ( still >= ringWait || ( ci == 0 && exact0 && ringWait < 2.0 && still >= 0.8 ) ) )
-			{
-				ci += 1;
-				aim = cands[ci];
-				trail.Clear();
-				still = 0;
-				TW3SE_Lua( "if NG and w3.valid(NG) then NG:Teleport({X = " + FloatToStringPrec( aim.X, 2 ) + ", Y = " + FloatToStringPrec( aim.Y, 2 ) + ", Z = " + FloatToStringPrec( aim.Z, 2 ) + ", W = 1}) end; return ''" );
-				continue;
-			}
-			// a teleport can show up seconds late: the old spot must not start the trail
-			if( trail.Size() == 0 && VecDistance2D( p, aim ) > 6.0 )
-			{
-				still += 0.25;
-				if( still >= 10.0 )
-					guideWhy = "no start";
-				// meanwhile set off toward where it will start, over open ground
-				me = thePlayer.GetWorldPosition();
-				parent.steerSpeed = 0;
-				if( VecDistance2D( me, aim ) > 4.0 && world.NavigationLineTest( me, aim, 0.4 ) )
-				{
-					parent.steerHeading = VecHeading( aim - me );
-					parent.steerSpeed = 1.0;
-				}
-				parent.steerActive = true;
-				tried = true;
-				continue;
-			}
-			if( trail.Size() == 0 || VecDistance( p, trail[ trail.Size() - 1 ] ) >= 1.0 )
-			{
-				trail.PushBack( p );
-				still = 0;
-				WatchdogFeed();		// the guide is coming: Geralt waiting for it isn't "stuck"
-				// speed it up only once it walks: a multiplier set before a fresh guide's AI starts
-				// froze it for good (2026-11-30: every guide of a new session stood still)
-				if( trail.Size() == 2 && speed != "1.0" )
-					TW3SE_Lua( "if NG and w3.valid(NG) then pcall(function() NG:SetAnimationSpeedMultiplier(" + speed + ") end) end; return ''" );
-			}
-			else
-				still += 0.25;
-			// the engine's whole route at once: the guide's planned path, if it ends at Geralt (else
-			// the follow tree only gets as near as it can, e.g. behind a wall: keep waiting as before)
-			if( trail.Size() >= 1 && ReadGuidePath( instant ) )
-			{
-				if( GuideEndsHere( instant ) )
-					break;
-				instant.Clear();
-			}
-			// meet halfway: Geralt joins the trail wherever he reaches it (the guide's end at the latest)
-			me = thePlayer.GetWorldPosition();
-			for( i = 0; i < trail.Size() && join < 0; i += 1 )
-				if( VecDistance2D( me, trail[i] ) <= 2.5 && AbsF( me.Z - trail[i].Z ) < 2.0 && world.NavigationLineTest( me, trail[i], 0.4 ) )
-					join = i;		// the line test: a trail point 2 m away can be behind a wall
-			if( join < 0 && VecDistance2D( me, p ) <= 3.0 && world.NavigationLineTest( me, p, 0.4 ) )
-				join = trail.Size() - 1;
-			if( join >= 0 )
-				break;
-			apart = VecDistance2D( me, p );
-			// why it gives up: never left any spot / came close but a wall is between them (no way
-			// round: the follow tree just gets as near as it can) / stopped on the way / out of time
-			if( trail.Size() <= 1 && still >= MaxF( ringWait * 2.0, 4.0 ) && ci + 1 >= cands.Size() )
-				guideWhy = "no start";
-			else if( trail.Size() > 1 && still >= 3.0 && WallBetween( me, p ) )
-				guideWhy = "no meet";
-			else if( trail.Size() > 1 && still >= 6.0 )
-				guideWhy = "stalled";
-			else if( spent >= limit )
-				guideWhy = "timeout";
-			// meanwhile head toward the guide, bent round obstacles; stand once that stops gaining
-			d = apart;
-			if( d < best - 0.3 )
-			{
-				best = d;
-				lost = 0;
-			}
-			else
-				lost += 0.25;
-			dir = VecNormalize2D( p - me );
-			desired = dir;
-			mac.AdjustRequestedMovementDirectionNavMesh( dir, 5.0, 120.0, 12, 6, desired );
-			parent.steerHeading = VecHeading( dir );
-			// only over open ground: with a wall between them (guide inside a house) he walked into the
-			// wall; now he stands (stick zeroed) and the guide comes round to him
-			parent.steerSpeed = 1.0;
-			if( lost > 2.0 || thePlayer.IsSwimming() || !world.NavigationLineTest( me, p, 0.4 ) )
-				parent.steerSpeed = 0;
-			parent.steerActive = true;
-			thePlayer.SetSprintToggle( parent.steerSpeed > 0 && d > 10.0 && !thePlayer.IsInCombat() && !thePlayer.IsInInterior() );
-			tried = true;
-		}
-		parent.steerSpeed = 0;
-		thePlayer.SetSprintToggle( false );
-		GuideGone();
-		WatchdogFeed();		// the guide loop has its own give-up rules; the next stage starts fresh
-		if( instant.Size() > 0 )
-		{
-			// Geralt -> the guide (its path reversed), then back along whatever it walked, then the goal
-			for( i = instant.Size() - 1; i >= 0; i -= 1 )
-				raw.PushBack( instant[i] );
-			if( won > 0 )
-				raw.PushBack( cands[ cands.Size() - won ] );
-			else
-				for( i = trail.Size() - 1; i >= 0; i -= 1 )
-					raw.PushBack( trail[i] );
-			if( !parent.lastPlanPartial )
-				raw.PushBack( goal );
-			PruneToCorners( raw, path );
-			parent.NPLog( "guide", "instant=" + IntToString( instant.Size() ) + ";secs=" + NPF( spent ) + ";route=" + IntToString( raw.Size() ) + "->" + IntToString( path.Size() ) + " points;spot=" + IntToString( ci + 1 ) + "/" + IntToString( cands.Size() ) + ";helper=" + IntToString( won ) );
-			return true;
-		}
-		parent.NPLog( "guide", "join=" + IntToString( join ) + ";why=" + guideWhy + ";secs=" + NPF( spent ) + ";points=" + IntToString( trail.Size() ) + ";spot=" + IntToString( ci + 1 ) + "/" + IntToString( cands.Size() ) );
-		if( join < 0 )
-		{
-			if( guideWhy == "" )
-				guideWhy = "stopped";
-			guideFails.PushBack( goal );
-			parent.steerActive = false;
-			return false;
-		}
-		// the trail reversed (from where Geralt joined back to the guide's start), then the goal; a hop
-		// ends where the guide started (a free spot), the real goal was already made walkable
-		for( i = join; i >= 0; i -= 1 )
-			raw.PushBack( trail[i] );
-		if( !parent.lastPlanPartial )
-			raw.PushBack( goal );
-		PruneToCorners( raw, path );
-		parent.NPLog( "guide", "route=" + IntToString( raw.Size() ) + "->" + IntToString( path.Size() ) + " points" );
-		return true;
-	}
-
-	// ---- whole-walk progress watchdog: Geralt hasn't moved 1.5 m in 8 s and no guide is coming
-	// (fed by GuideRoute while its guide moves) -> the walk ends, reason "blocked". Catches walking on
+	// ---- whole-walk progress watchdog: Geralt hasn't moved 1.5 m in 8 s
+	// -> the walk ends, reason "blocked". Catches walking on
 	// the spot against a wall and waiting forever, whatever stage of the walk he's in.
 	private var wdPos : Vector;
 	private var wdT : float;
@@ -1303,254 +1066,166 @@ state NeuroProbe_Walk in CNeuroProbe
 		return true;
 	}
 
-	// Out of the building by the nearest door: a guide to a point 1 m inside it (inside one house the
-	// guide works; plain steering got lost among the tables), then 2.5 m on through it (the threshold
-	// still counts as inside). True when he got out.
-	latent function LeaveBuilding( stepOut : bool ) : bool
+	// The route the game itself computes (the line it draws on the minimap: doors, stairs and floors are in
+	// it), read through Immersive Navigation's plugin. Any goal, ~30 ms, but only the next ~15 m of it:
+	// NativeWalk asks again on the way. lastPlanPartial: this piece doesn't get to the goal.
+	latent function NativeRoute( goal : Vector, range : float, round : bool, out path : array< Vector > ) : bool
 	{
-		var door, inside, doorIn, outside, beyond, p : Vector;
-		var path : array< Vector >;
-		var ok : bool;
-		var k : int;
-		var far : float;
+		var me, p, from : Vector;
+		var n, i : int;
 
-		inside = thePlayer.GetWorldPosition();
-		if( !NearestDoor( door ) )
+		path.Clear();
+		if( nativeMisses >= 3 )
 			return false;
-		parent.Notify( "Heading out the door first" );
-		doorIn = door + VecNormalize2D( inside - door ) * 1.0;
-		if( theGame.GetWorld().NavigationFindSafeSpot( doorIn, 0.5, 1.0, beyond ) )
-			doorIn = beyond;
-		ok = GuideRoute( doorIn, path );
-		if( ok )
-			ok = Follow( path, 1.0 );
-		else
-			ok = PlannerWalk( doorIn, 1.0 );	// he's in a pocket the guide won't enter (behind the bar)
-		// at the door: the outdoor guide can start now; its meet-halfway step walks him out through the
-		// open doorway (stepping out first is the fallback when that doesn't work)
-		if( !stepOut )
-			return ok;
-		// the way out: of the spots 3 m round the door with a clear line from it, the one farthest from
-		// where he started, i.e. straight out (the line Geralt->door crossed the wall at a slant into the
-		// frame; a "wall between" test failed too: the ray from inside passes the open doorway)
-		outside = door + VecNormalize2D( door - doorIn ) * 2.5;
-		far = 0;
-		for( k = 0; k < 8; k += 1 )
-		{
-			p = door + VecFromHeading( 45.0 * (float)k ) * 3.0;
-			if( theGame.GetWorld().NavigationFindSafeSpot( p, 0.5, 1.0, beyond )
-				&& !WallBetween( door, beyond ) && VecDistance2D( inside, beyond ) > far )
-			{
-				far = VecDistance2D( inside, beyond );
-				outside = beyond;
-			}
-		}
-		ok = TryWalk( outside );
-		return !thePlayer.IsInInterior();
-	}
-
-	// A short walk on the grid planner alone (all its modes), for getting out of pockets a guide won't
-	// enter: it leaves them fine, but doesn't come in to Geralt (behind the bar, like a house).
-	latent function PlannerWalk( goal : Vector, range : float ) : bool
-	{
-		var path : array< Vector >;
-		var mode : int;
-		var planned, ok : bool;
-
-		for( mode = 0; mode <= 3 && !planned; mode += 1 )
-			planned = PlanPath( thePlayer.GetWorldPosition(), goal, range, mode, path );
-		if( !planned )
-			return false;
-		ok = Follow( path, range );
-		return ok;
-	}
-
-	// The unlocked door nearest Geralt (within 30 m), on the navmesh.
-	function NearestDoor( out spot : Vector ) : bool
-	{
-		var k : int;
-		var best : float;
-		var me, s : Vector;
-
-		FindDoors( 30.0 );
 		me = thePlayer.GetWorldPosition();
-		best = 100000.0;
-		for( k = 0; k < doorPos.Size(); k += 1 )
+		n = AskNative( me, goal, 0.3 );
+		// pressed into a nook off the walkable ground there's no route from where he stands, but there is from
+		// a step beside him: the first such spot with nothing in between starts the route
+		for( i = 0; i < 16 && n <= 1 && round && nativeRev != 0 && !parent.steerCancelled; i += 1 )
 		{
-			if( VecDistance2D( doorPos[k], me ) < best )
-			{
-				best = VecDistance2D( doorPos[k], me );
-				spot = doorPos[k];
-			}
+			from = me + VecFromHeading( 45.0 * (float)i ) * ( 1.0 + (float)( i / 8 ) );
+			if( WallBetween( me, from ) )
+				continue;
+			n = AskNative( from, goal, 0.05 );
+			if( n > 1 )
+				path.PushBack( from );
 		}
-		if( best > 30.0 )
+		if( n <= 1 )
+		{
+			// no answer at all three times running: the plugin doesn't work on this exe, stop waiting for it
+			if( nativeRev == 0 )
+				nativeMisses += 1;
+			parent.NPLog( "nativeroute", "none;rev=" + IntToString( nativeRev ) );
 			return false;
-		if( theGame.GetWorld().NavigationFindSafeSpot( spot, 0.5, 2.0, s ) )
-			spot = s;
+		}
+		nativeMisses = 0;
+		for( i = 0; i < n; i += 1 )
+		{
+			p = Vector( INAV_NativeComponent( i, 0 ), INAV_NativeComponent( i, 1 ), INAV_NativeComponent( i, 2 ), 1.0 );
+			path.PushBack( p );
+		}
+		parent.lastPlanPartial = VecDistance2D( p, goal ) > range + 3.0 || AbsF( p.Z - goal.Z ) > 2.5;
+		parent.NPLog( "nativeroute", "points=" + IntToString( n ) + ";end=" + NPF( VecDistance( p, goal ) ) );
+		if( !parent.lastPlanPartial )
+			path.PushBack( goal );
 		return true;
 	}
 
-	// A walkable spot 4-10 m from Geralt with a straight clear line to it: out of a dead end (the grass
-	// strip behind the tavern isn't joined to the navmesh the guide uses) before asking the guide again.
-	function EscapeSpot( out spot : Vector ) : bool
-	{
-		var me, p, s : Vector;
-		var r : float;
-		var k : int;
-		var world : CWorld;
+	// One request to the plugin: how many points came within secs.
+	private var nativeRev : int;		// its counter: 0 = the plugin never answered
 
-		world = theGame.GetWorld();
-		me = thePlayer.GetWorldPosition();
-		for( r = 4.0; r < 11.0; r += 3.0 )
+	latent function AskNative( from : Vector, goal : Vector, secs : float ) : int
+	{
+		var t0 : float;
+		var n : int;
+
+		INAV_NativeStop();		// drop the last piece: it would count as the answer to this one
+		t0 = parent.Now();
+		while( n <= 1 && parent.Now() - t0 < secs )
 		{
-			for( k = 0; k < 8; k += 1 )
-			{
-				p = me + VecFromHeading( 45.0 * (float)k ) * r;
-				if( world.NavigationFindSafeSpot( p, 0.5, 1.5, s ) && AbsF( s.Z - me.Z ) < 2.0
-					&& VecDistance2D( s, me ) > 3.0 && world.NavigationLineTest( me, s, 0.4 ) )
-				{
-					spot = s;
-					return true;
-				}
-			}
+			nativeRev = INAV_NativeUpdate( true, true, from.X, from.Y, from.Z, goal.X, goal.Y, goal.Z );
+			n = INAV_NativeCount();
+			if( n <= 1 )
+				SleepOneFrame();
 		}
-		return false;
+		return n;
 	}
 
-	function NearAny( pts : array< Vector >, p : Vector, d : float ) : bool
+	// Along the game's own route, piece by piece. False: no route came (the planner takes
+	// over), or it ends short of the goal: then there's no way for the game either (failReason no_route).
+	latent function NativeWalk( goal : Vector, range : float ) : bool
 	{
-		var k : int;
+		var path : array< Vector >;
+		var end, lastEnd : Vector;
+		var asks, snags : int;
+		var ok, got, atEnd : bool;
 
-		for( k = 0; k < pts.Size(); k += 1 )
-			if( VecDistance2D( pts[k], p ) < d )
+		for( asks = 0; asks < 400 && !parent.steerCancelled; asks += 1 )
+		{
+			if( parent.walkEntity )
+				goal = parent.walkEntity.GetWorldPosition();
+			if( asks > 0 )
+			{
+				parent.steerActive = true;		// keep moving through the frame or two an answer takes
+				parent.steerSpeed = 1.0;
+			}
+			atEnd = asks > 0 && VecDistance( thePlayer.GetWorldPosition(), lastEnd ) < 6.0;
+			got = NativeRoute( goal, range, !atEnd, path );
+			if( !got )
+			{
+				if( atEnd )
+					parent.failReason = "no_route";		// nothing left of a route that ended here: as near as the game gets
+				parent.lastPlanPartial = false;
+				return false;
+			}
+			parent.routeSource = "native";
+			end = path[ path.Size() - 1 ];
+			if( !parent.lastPlanPartial )
+				ok = Follow( path, range );
+			else if( VecDistance( end, lastEnd ) < 1.0 && VecDistance( thePlayer.GetWorldPosition(), end ) < 6.0 )
+			{
+				parent.lastPlanPartial = false;
+				parent.failReason = "no_route";
+				return false;
+			}
+			else
+				ok = Follow( path, 5.0 );
+			lastEnd = end;
+			if( !ok && parent.failReason == "replan" && parent.walkEntity )
+			{
+				parent.failReason = "";		// they walked on: the next piece goes to where they are now
+				continue;
+			}
+			if( !ok && WalkOver() )
+				return false;
+			if( ok && !parent.lastPlanPartial )
 				return true;
+			if( !ok )
+			{
+				snags += 1;
+				if( snags >= 3 )
+					break;
+				lastEnd = Vector( 0, 0, -9999, 1 );
+			}
+		}
+		parent.lastPlanPartial = false;
 		return false;
 	}
 
-	// Keep only the corners of a breadcrumb trail (1 m apart): a point stays when the straight line from
-	// the last kept point to the one after it isn't clear (0.45 m wide: off door jambs). Steps and door
-	// thresholds stay whatever the line test says (checked first: a shallow stair can pass it).
-	function PruneToCorners( raw : array< Vector >, out path : array< Vector > )
-	{
-		var world : CWorld;
-		var j : int;
-		var last : Vector;
+	// The plugin holds one request at a time, and Immersive Navigation's own guide (the raven, the trail)
+	// asks for its target every frame: each cancels the other's. Its guide waits while Geralt walks.
+	private var guidePaused : bool;
 
-		path.Clear();
-		if( raw.Size() == 0 )
+	function PauseGuide( on : bool )
+	{
+		if( on == guidePaused )
 			return;
-		world = theGame.GetWorld();
-		// doorPos: GuideRoute (the only caller) scanned 150 m round the same spot just before
-		path.PushBack( raw[0] );
-		last = raw[0];
-		for( j = 1; j < raw.Size() - 1; j += 1 )
-		{
-			if( AbsF( raw[j].Z - raw[j - 1].Z ) > 0.3 || AbsF( raw[j + 1].Z - raw[j].Z ) > 0.3 || NearDoor( raw[j] )
-				|| !world.NavigationLineTest( last, raw[j + 1], 0.45 ) )
-			{
-				path.PushBack( raw[j] );
-				last = raw[j];
-			}
-		}
-		if( raw.Size() > 1 )
-			path.PushBack( raw[ raw.Size() - 1 ] );
+		if( on && TW3SE_GetBool( theGame.GetHud(), "INAV_GuidancePaused" ) )
+			return;		// the player has it off already: leave it
+		guidePaused = on;
+		TW3SE_SetBool( theGame.GetHud(), "INAV_GuidancePaused", on );
 	}
 
-	// park the guide (hidden, standing) for the next walk
-	function GuideGone()
+	event OnLeaveState( nextStateName : name )
 	{
-		var me, away : Vector;
-		var k : int;
-		var who : string;
-
-		// out of the way: it stops where it met Geralt (often in the doorway he's about to walk
-		// through) and has a body, so it stood there as an invisible wall. 30 m back from the goal.
-		me = thePlayer.GetWorldPosition();
-		away = parent.SnapToWalkable( me + VecNormalize2D( me - parent.walkTarget ) * 30.0 );
-		TW3SE_Lua( "if NG and w3.valid(NG) then pcall(function() NG:SetAnimationSpeedMultiplier(1.0) end); if NGID then pcall(function() w3.ai.cancel(NG, NGID) end) end; "
-			+ "NG:Teleport({X = " + FloatToStringPrec( away.X, 2 ) + ", Y = " + FloatToStringPrec( away.Y, 2 ) + ", Z = " + FloatToStringPrec( away.Z, 2 ) + ", W = 1}) end; NGID = nil; return ''" );
-		// the helpers: parked beside it, not following (a body following Geralt is an invisible wall)
-		for( k = 2; k <= 3; k += 1 )
-		{
-			away.X += 1.5;
-			who = "NG" + IntToString( k );
-			TW3SE_Lua( "if " + who + " and w3.valid(" + who + ") then " + NPGuideLua( who, away, false ) + " end; return ''" );
-		}
-	}
-
-	// Does this guide path end at Geralt (within 4 m, about his height, nothing in between)? Else the
-	// follow tree only got as near as it could (behind a wall, another level).
-	function GuideEndsHere( pts : array< Vector > ) : bool
-	{
-		var me, q : Vector;
-
-		if( pts.Size() == 0 )
-			return false;
-		me = thePlayer.GetWorldPosition();
-		q = pts[ pts.Size() - 1 ];
-		return VecDistance2D( me, q ) <= 4.0 && AbsF( me.Z - q.Z ) < 2.0 && theGame.GetWorld().NavigationLineTest( me, q, 0.4 );
-	}
-
-	// The guide's planned path (the engine's navmesh route toward Geralt), read at once instead of
-	// waiting for it to walk it: sampled every 0.5 m from where it stands (1.5 m chords cut a corner by
-	// ~0.5 m, and a doorway is ~1.5 m wide), sent back as its corners only: a point is kept when the
-	// samples since the last kept one stray > 0.15 m off a straight line, or at a height step. Nearest
-	// first. Only a guide that is moving has a path (verified 2026-12-01 on a following squire).
-	function ReadGuidePath( out pts : array< Vector >, optional who : string ) : bool
-	{
-		var s, one, rest, a, b, c, tail : string;
-
-		pts.Clear();
-		if( who == "" )
-			who = "NG";
-		s = TW3SE_Lua( "local G = " + who + "; if not (G and w3.valid(G)) then return [[]] end; local ok0, r = pcall(function() "
-			+ "local mac = G:GetMovingAgentComponent(); local p, t = {}, {}; for d = 0.5, 250, 0.5 do "
-			+ "local ok, v = mac:GetPathPointInDistance(d, {X = 0, Y = 0, Z = 0, W = 0}); if not ok then break end; p[#p + 1] = v end; "
-			+ "local function add(v) t[#t + 1] = string.format([[%.2f %.2f %.2f]], v.X, v.Y, v.Z) end; "
-			+ "if #p == 0 then return [[]] end; add(p[1]); local L = 1; "
-			+ "for i = 2, #p - 1 do local A, C = p[L], p[i + 1]; local dx, dy = C.X - A.X, C.Y - A.Y; "
-			+ "local len = math.sqrt(dx * dx + dy * dy) + 0.0001; local bad = math.abs(p[i + 1].Z - p[i].Z) > 0.3; "
-			+ "for k = L + 1, i do local q = p[k]; if math.abs((q.X - A.X) * dy - (q.Y - A.Y) * dx) / len > 0.15 then bad = true; break end end; "
-			+ "if bad then add(p[i]); L = i end end; "
-			+ "if #p > 1 then add(p[#p]) end; return table.concat(t, [[;]]) end); "
-			+ "if ok0 then return r end; return [[]]" );
-		while( s != "" )
-		{
-			if( !StrSplitFirst( s, ";", one, rest ) )
-			{
-				one = s;
-				rest = "";
-			}
-			s = rest;
-			if( StrSplitFirst( one, " ", a, tail ) && StrSplitFirst( tail, " ", b, c ) )
-				pts.PushBack( Vector( StringToFloat( a ), StringToFloat( b ), StringToFloat( c ), 1.0 ) );
-		}
-		return pts.Size() > 0;
-	}
-
-	function GuideWhyText() : string
-	{
-		if( guideWhy != "" && parent.routeSource != "guide" )
-			return ", guide: " + guideWhy;
-		return "";
+		PauseGuide( false );
+		super.OnLeaveState( nextStateName );
 	}
 
 	latent function WalkRoute( goal : Vector, range : float ) : bool
 	{
 		var path : array< Vector >;
 		var mode, attempt : int;
-		var ok, planned, guided, stepped : bool;
-		var spot, me, end : Vector;
-		var direct : bool;
+		var ok, planned, direct : bool;
+		var me, end : Vector;
 		var check : string;
 
-		// short and clear outdoors: just walk it. The guide costs ~5 s to start and the planner steps
-		// carefully; Follow still has whiskers and snag recovery, and a failure falls through below
+		// a few metres and clear: just walk it. Anything longer takes the game's route: direct walks failed 3 of 4 in the logs, one only 6.6 m long (walls closing in indoors)
 		me = thePlayer.GetWorldPosition();
 		end = parent.SnapToWalkable( goal );
 		if( VecDistance2D( end, goal ) > 1.0 )
 			end = goal;
-		direct = !thePlayer.IsSwimming() && VecDistance2D( me, goal ) < 30.0 && AbsF( end.Z - me.Z ) < 3.0
+		direct = !thePlayer.IsSwimming() && VecDistance2D( me, goal ) < 4.0 && AbsF( end.Z - me.Z ) < 3.0
 			&& !thePlayer.IsInInterior() && !UnderRoof( me )
 			&& theGame.GetWorld().NavigationLineTest( me, end, 0.4 ) && !WallBetween( me, end ) && !NearStuckLine( me, end );
 		if( direct )
@@ -1569,75 +1244,27 @@ state NeuroProbe_Walk in CNeuroProbe
 			path.PushBack( end );
 			parent.routeSource = "direct";
 			ok = Follow( path, range );
-			if( ok || parent.steerCancelled )
+			if( ok || WalkOver() )
 				return ok;
 			path.Clear();
 		}
 
-		// first choice: the engine's navmesh route, walked by a hidden guide (GuideRoute). Indoors with the goal
-		// beyond the walls: a guide follows Geralt out of a house but not into one (it wanders round
-		// outside for a minute), so leave by the door first
-		if( !thePlayer.IsSwimming() && !escaped && ( thePlayer.IsInInterior() || UnderRoof( thePlayer.GetWorldPosition() ) )
-			&& !UnderRoof( goal ) && WallBetween( thePlayer.GetWorldPosition(), goal )
-			&& VecDistance2D( thePlayer.GetWorldPosition(), goal ) > 12.0 && !doorTried )
-		{
-			doorTried = true;
-			stepped = LeaveBuilding( false );
-		}
+		// first choice: the game's own route. If that says there's no way, the others only cost time.
 		if( !thePlayer.IsSwimming() )
 		{
-			guided = GuideRoute( goal, path );
-			// the guide came close but a wall stayed between them, or never set off: Geralt may stand
-			// in a dead end (the grass strip behind the tavern); step out once and ask again
-			if( !guided && !escaped && !parent.steerCancelled && !thePlayer.IsInInterior() && !UnderRoof( thePlayer.GetWorldPosition() )
-				&& ( guideWhy == "no meet" || guideWhy == "no start" ) )
+			ok = NativeWalk( goal, range );
+			if( ok || WalkOver() || parent.failReason == "no_route" )
 			{
-				escaped = true;
-				if( EscapeSpot( spot ) )
-				{
-					parent.Notify( "Stepping out of a dead end first" );
-					stepped = TryWalk( spot );
-					guideFails.Clear();
-					guided = GuideRoute( goal, path );
-				}
-			}
-			// indoors (the guide's first go wasn't the door step): leave by the door, ask again
-			else if( !guided && !escaped && !parent.steerCancelled && ( thePlayer.IsInInterior() || UnderRoof( thePlayer.GetWorldPosition() ) )
-				&& ( guideWhy == "no meet" || guideWhy == "no start" || guideWhy == "stalled" ) )
-			{
-				escaped = true;
-				stepped = LeaveBuilding( true );
-				if( stepped )
-				{
-					guideFails.Clear();
-					guided = GuideRoute( goal, path );
-				}
-			}
-			if( guided )
-				parent.routeSource = "guide";
-			// a hop: hand over 15 m before its end, so the next guide is already out while he walks on
-			if( guided && parent.lastPlanPartial )
-				ok = Follow( path, 15.0 );
-			else if( guided )
-				ok = Follow( path, range );
-			// stuck on the engine's route: ask the engine again from where he stands (a route costs
-			// ~0.25 s now), twice, before the grid planner invents a different one
-			for( attempt = 0; attempt < 2 && guided && !ok && !parent.steerCancelled; attempt += 1 )
-			{
-				guided = GuideRoute( goal, path );
-				parent.NPLog( "guide", "requery=" + IntToString( attempt + 1 ) + ";got=" + NPBool( guided ) );
-				if( guided && parent.lastPlanPartial )
-					ok = Follow( path, 15.0 );
-				else if( guided )
-					ok = Follow( path, range );
-			}
-			if( ok || parent.steerCancelled )
+				if( !ok && parent.failReason == "no_route" )
+					parent.Notify( "No route to " + parent.walkLabel + FloorNote( goal ) );
 				return ok;
+			}
 		}
+
+		// no answer from the plugin, or swimming: the grid planner over navmesh probes, on one floor
 		parent.lastPlanPartial = false;
 		for( attempt = 0; attempt < 4 && !ok && !parent.steerCancelled; attempt += 1 )
 		{
-			// fallback: the grid planner over navmesh probes (ComputeZ, LineTest, obstacle distance)
 			planned = false;
 			for( mode = 0; mode <= 3 && !planned; mode += 1 )
 				planned = PlanPath( thePlayer.GetWorldPosition(), goal, range, mode, path );
@@ -1657,6 +1284,14 @@ state NeuroProbe_Walk in CNeuroProbe
 		if( !ok && !parent.steerCancelled )
 			parent.Notify( "Couldn't get past an obstacle on the way to " + parent.walkLabel );
 		return ok;
+	}
+
+	// This walk is over whatever route might come next: cancelled, a fight, the goal walked off (PathWalk
+	// plans again from where they are) or is gone.
+	function WalkOver() : bool
+	{
+		return parent.steerCancelled || parent.failReason == "interrupted" || parent.failReason == "interrupted_combat"
+			|| parent.failReason == "replan" || parent.failReason == "target_lost";
 	}
 
 	// The walk's goal is a thing with a real position (not a map pin with a rough height).
@@ -1973,6 +1608,10 @@ state NeuroProbe_Walk in CNeuroProbe
 			path.PushBack( raw[j] );
 			i = j;
 		}
+		// the search stops in a cell up to range + 1 m from the goal: end at the goal itself, as the other
+		// routes do, or 'arrived' is measured from that cell (he stopped 4.5 m short of a chest)
+		if( !parent.lastPlanPartial )
+			path.PushBack( goal );
 		return true;
 	}
 
@@ -1995,10 +1634,9 @@ state NeuroProbe_Walk in CNeuroProbe
 	}
 
 	private var doorPos : array< Vector >;		// doors around this plan (the looser modes bend rules there)
-	private var guideFails : array< Vector >;	// goals the guide couldn't reach this walk: don't ask again
-	private var guideWhy : string;		// why the guide gave up last: no start, no meet, stalled, timeout
-	private var escaped : bool;		// stepped out of a dead end once this walk
-	private var doorTried : bool;		// went to the door (overlap version) once this walk
+	private var doorsAt, doorsRange : float;	// FindDoors: when, how wide and from where the last scan was
+	private var doorsFrom : Vector;
+	private var nativeMisses : int;		// Immersive Navigation gave no answer this often in a row (3: don't ask again)
 
 	function FindDoors( range : float )
 	{
@@ -2006,6 +1644,13 @@ state NeuroProbe_Walk in CNeuroProbe
 		var d : CDoorComponent;
 		var i : int;
 
+		// a fresh scan from about here, at least as wide, is still good (4 callers per walk)
+		if( parent.WallNow() - doorsAt < 2.0 && doorsRange >= MinF( range, 150.0 )
+			&& VecDistance2D( thePlayer.GetWorldPosition(), doorsFrom ) < 5.0 )
+			return;
+		doorsAt = parent.WallNow();
+		doorsRange = MinF( range, 150.0 );
+		doorsFrom = thePlayer.GetWorldPosition();
 		doorPos.Clear();
 		FindGameplayEntitiesInRange( ents, thePlayer, MinF( range, 150.0 ), 300 );
 		for( i = 0; i < ents.Size(); i += 1 )
@@ -2215,16 +1860,6 @@ state NeuroProbe_Follow in CNeuroProbe
 		FollowEntry();
 	}
 
-	// the walk state's wall check (state functions aren't shared): a ray at chest height
-	function WallBetween( a : Vector, b : Vector ) : bool
-	{
-		var hit, normal : Vector;
-
-		a.Z += 1.5;
-		b.Z += 1.5;
-		return theGame.GetWorld().StaticTrace( a, b, hit, normal );
-	}
-
 	entry function FollowEntry()
 	{
 		var who : CActor;
@@ -2239,6 +1874,9 @@ state NeuroProbe_Follow in CNeuroProbe
 		var aimWas : Vector;
 		var bestD, progAt : float;
 		var player : CR4Player;
+		var yieldR : int;
+		var covered, toldAt : float;
+		var prevC : Vector;
 
 		who = parent.followTarget;
 		label = parent.followLabel;
@@ -2258,6 +1896,8 @@ state NeuroProbe_Follow in CNeuroProbe
 		progAt = parent.Now();
 		bestD = 100000.0;
 		jumpAt = -10.0;
+		prevC = prev;
+		toldAt = parent.Now();
 		parent.steerCancelled = false;
 		parent.steerActive = true;
 		while( true )
@@ -2273,19 +1913,26 @@ state NeuroProbe_Follow in CNeuroProbe
 				why = "gone";
 				break;
 			}
-			if( theGame.IsDialogOrCutscenePlaying() )
+			yieldR = NPMoveYield( parent );
+			if( yieldR == 2 )
 			{
-				parent.steerSpeed = 0;
-				continue;
-			}
-			if( thePlayer.IsInCombat() )
-			{
-				why = "fight";
+				why = "interrupted";
+				if( thePlayer.IsInCombat() )
+					why = "fight";
 				break;
 			}
 			me = thePlayer.GetWorldPosition();
 			there = who.GetWorldPosition();
 			gap = VecDistance2D( me, there );
+			covered += MinF( VecDistance2D( me, prevC ), 2.0 );		// capped: a scene may move Geralt
+			prevC = me;
+			// news every 30 s while they lead (an escort heard nothing for 45 s and she called it off)
+			if( parent.Now() - toldAt > 30.0 && parent.Now() - lastMove < 5.0 )
+			{
+				toldAt = parent.Now();
+				parent.Notify( "Still following " + label + ", " + FloatToStringPrec( gap, 0 ) + " m ahead of Geralt ("
+					+ FloatToStringPrec( covered, 0 ) + " m so far). " + parent.ObjectiveText() );
+			}
 			if( gap > 80.0 )
 			{
 				why = "lost";
@@ -2312,8 +1959,11 @@ state NeuroProbe_Follow in CNeuroProbe
 				crumbs.Clear();
 				crumbs.PushBack( there );
 			}
-			// close behind: stand (an escort stops to talk, or waits for Geralt)
-			if( gap <= parent.followDist && AbsF( me.Z - there.Z ) < 1.5 && !WallBetween( me, there ) )
+			// close behind: stand (an escort stops to talk, or waits for Geralt). 3-8 s after they stopped: in
+			// to 2 m, since an escort waits for Geralt to come close (at 5 m the chamberlain stood there for good);
+			// after that stand wherever he got (a desk in the way)
+			if( gap <= parent.followDist && AbsF( me.Z - there.Z ) < 1.5 && !WallBetween( me, there )
+				&& !( gap > 2.0 && parent.Now() - lastMove > 3.0 && parent.Now() - lastMove < 8.0 ) )
 			{
 				parent.steerSpeed = 0;
 				parent.climbOK = false;
@@ -2367,7 +2017,7 @@ state NeuroProbe_Follow in CNeuroProbe
 				continue;
 			}
 			// stuck at about their height: a jump (a gap or a low wall they got over), at most every 2 s
-			if( stuck > 1.0 && AbsF( aim.Z - me.Z ) < 1.5 && parent.Now() - jumpAt > 2.0 )
+			if( stuck > 1.0 && gap > parent.followDist && AbsF( aim.Z - me.Z ) < 1.5 && parent.Now() - jumpAt > 2.0 )
 			{
 				player = thePlayer;
 				player.substateManager.QueueStateExternal( 'Jump' );		// the game's own jump, as the key does
@@ -2386,7 +2036,7 @@ state NeuroProbe_Follow in CNeuroProbe
 		thePlayer.SetSprintToggle( false );
 		parent.NPLog( "follow", "end=" + why + ";jumps=" + IntToString( jumps ) );
 		if( why == "gone" )
-			parent.Notify( "Stopped following " + label + ": they're gone" );
+			parent.Notify( "Stopped following " + label + ": they're gone (a scene may have taken them: follow again once they're back)" );
 		else if( why == "fight" )
 			parent.Notify( "Stopped following " + label + " for a fight: follow again after it" );
 		else if( why == "lost" )
@@ -2403,6 +2053,40 @@ state NeuroProbe_Follow in CNeuroProbe
 	}
 }
 
+// ---- one interruption check for every movement loop (walk, route wait, ladders, climbs, follow mode).
+// 0: carry on. 1: it paused (scene, dialogue, menu, game paused, the threat prompt) and goes on now:
+// re-read positions, restart timers. 2: stop: cancelled (real stick, stop, another order), or a fight
+// with an attacker within 15 m that she didn't choose to ignore (the walk is saved for resume_walk).
+latent function NPMoveYield( probe : CNeuroProbe ) : int
+{
+	var paused : bool;
+
+	while( theGame.IsDialogOrCutscenePlaying() || theGame.IsPaused() || probe.threatPending || probe.CurrentMenu() )
+	{
+		if( probe.steerCancelled )
+			break;
+		paused = true;
+		probe.steerSpeed = 0;
+		Sleep( 0.25 );
+	}
+	if( probe.steerCancelled )
+	{
+		if( probe.failReason == "" )
+			probe.failReason = "interrupted";
+		return 2;
+	}
+	if( thePlayer.IsInCombat() && !probe.fightIgnored && probe.NearestAttacker( 15.0, NULL ) )
+	{
+		probe.SaveWalkForResume();
+		probe.failReason = "interrupted_combat";
+		probe.steerSpeed = 0;
+		return 2;
+	}
+	if( paused )
+		return 1;
+	return 0;
+}
+
 // ---- ladders, for walks and follow: the ladder toward a goal a level up or down. Up: one whose foot is
 // on his level; down: one whose foot is 1.5 m+ below him and not below the goal's level, within 15 m.
 // He walks to it (up: 1.5 m in front of its face, its heading points to the side you climb from; down:
@@ -2416,6 +2100,7 @@ latent function NPTakeLadder( probe : CNeuroProbe, target : Vector, goUp : bool 
 	var me, lp, foot, face : Vector;
 	var score, bestScore, spent, z0, far, still : float;
 	var player : CR4Player;
+	var y : int;
 
 	player = thePlayer;
 	me = thePlayer.GetWorldPosition();
@@ -2448,15 +2133,27 @@ latent function NPTakeLadder( probe : CNeuroProbe, target : Vector, goUp : bool 
 	foot.Z = me.Z;
 	probe.NPLog( "ladder", "go=" + NPF( VecDistance2D( me, lp ) ) + "m;up=" + NPBool( goUp ) + ";at=" + NPF( lp.X ) + " " + NPF( lp.Y ) + " " + NPF( lp.Z ) );
 	probe.climbOK = false;
-	while( spent < 8.0 && VecDistance2D( thePlayer.GetWorldPosition(), foot ) > 0.5 && !probe.steerCancelled )
+	far = 1000.0;
+	while( spent < 8.0 && still < 1.5 && VecDistance2D( thePlayer.GetWorldPosition(), foot ) > 0.5 && !probe.steerCancelled )
 	{
+		y = NPMoveYield( probe );
+		if( y == 2 )
+			return false;
 		me = thePlayer.GetWorldPosition();
 		probe.steerHeading = VecHeading( foot - me );
 		probe.steerSpeed = 0.6;
 		probe.steerActive = true;
 		Sleep( 0.1 );
 		spent += 0.1;
+		still += 0.1;
+		if( VecDistance2D( me, foot ) < far - 0.3 )
+		{
+			far = VecDistance2D( me, foot );
+			still = 0;		// getting there; a wall in between: no use pushing at it for 8 s
+		}
 	}
+	far = 0;
+	still = 0;
 	me = thePlayer.GetWorldPosition();
 	if( VecDistance2D( me, foot ) > 1.5 )
 	{
@@ -2469,6 +2166,9 @@ latent function NPTakeLadder( probe : CNeuroProbe, target : Vector, goUp : bool 
 	probe.ladderOK = true;
 	while( spent < 14.0 && !probe.steerCancelled )
 	{
+		y = NPMoveYield( probe );
+		if( y == 2 )
+			break;
 		me = thePlayer.GetWorldPosition();
 		// on it (the exploration interaction runs, or he has moved): the interact input goes back to the
 		// real key, which on a ladder means letting go

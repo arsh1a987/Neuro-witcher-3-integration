@@ -1,5 +1,16 @@
+# The repo lives in the game folder itself: ignore everything, let only our files in.
+/*
+!/.gitignore
+!/README.md
+!/ACTIONS.md
+!/mods/
+/mods/*
+!/mods/modNeuroProbe/
+!/neuro_bridge/
 __pycache__/
 *.pyc
-neuro_bridge/mock_actions.txt
-neuro_bridge/llm_sessions/
-neuro_bridge/logs/
+/neuro_bridge/mock_actions.txt
+/neuro_bridge/bridge_run.txt
+/neuro_bridge/llm_sessions_run.txt
+/neuro_bridge/llm_sessions/
+/neuro_bridge/logs/

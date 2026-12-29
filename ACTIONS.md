@@ -1,6 +1,6 @@
 # Actions
 
-Every action the bridge can offer Neuro (109), generated from `neuro_bridge.py`. She only ever sees the ones that fit the moment: the situation (exploring, combat, a dialogue...), and for some actions a condition such as riding or standing at a signpost. Ciri gets her own set in her sections.
+Every action the bridge can offer Neuro (110), generated from `neuro_bridge.py`. She only ever sees the ones that fit the moment: the situation (exploring, combat, a dialogue...), and for some actions a condition such as riding or standing at a signpost. Ciri gets her own set in her sections.
 
 ## Exploring
 
@@ -19,14 +19,15 @@ Every action the bridge can offer Neuro (109), generated from `neuro_bridge.py`.
 | `drop` | id, qty? | exploring, menu; Geralt only | Drop item id (qty optional). |
 | `eat` | id | exploring, menu, combat; Geralt only | Eat a FOOD item by its inventory id. Do not use for potions; use drink with the quick-slot number shown by potions. |
 | `equip` | id | exploring, menu; Geralt only | Equip item id from inventory. |
+| `equip_best` | - | exploring, menu; Geralt only | Put on the best gear Geralt can wear in every slot (swords, armor, gloves, trousers, boots, crossbow) at once. |
 | `escape_hazard` | - | exploring, combat, enemies near; when bees are attacking; Geralt only | Run away from the nearest beehive while bee-swarm damage is active. |
 | `explore` | - | exploring | Walk to the nearest place on the map not visited yet. |
 | `fast_travel` | id | exploring; when at a signpost | Fast travel to signpost ft<id>; stand at a signpost first. |
 | `follow` | target, dist? | exploring | Follow someone closely along their own path (escorts, chases, 'follow me', climbing and jumping where they do): an id from nearby, or a name within 60 m (e.g. Ciri, even when nearby doesn't list her). Keeps going until stop() or another order; dist: how close (m). |
-| `follow_quest` | rs?=auto\|direct\|road\|explore | exploring | Travel to the tracked quest objective. rs as in go (optional). |
+| `follow_quest` | rs?=auto\|explore | exploring | Travel to the tracked quest objective. rs as in go (optional). |
 | `follow_trail` | - | exploring | Follow a trail of clues or footprints, clue to clue. |
 | `gallop` | on | exploring; when riding | While riding: true for full speed (tires the horse), false for a normal gallop. |
-| `go` | id, rs?=auto\|direct\|road\|explore | exploring | Travel to place p<id> from places. rs: auto, direct, road or explore (optional). |
+| `go` | id, rs?=auto\|explore | exploring | Travel to place p<id> from places. rs: explore = swimming is fine (optional). |
 | `interact` | - | exploring, combat | Use whatever the game prompts for right in front of you. |
 | `inventory` | filter? | exploring, menu, shop, stash; Geralt only | List items: gear, alchemy, ingredients, junk, books, all, or part of a name. |
 | `investigate` | id | exploring | Walk to clue id and examine it. |

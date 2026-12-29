@@ -6,7 +6,8 @@ refusals/rejections with the game's reasons.
 import collections, glob, json, os, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-path = sys.argv[1] if len(sys.argv) > 1 else max(glob.glob(os.path.join(HERE, "llm_sessions", "*.jsonl")), key=os.path.getmtime)
+path = sys.argv[1] if len(sys.argv) > 1 else max((f for f in glob.glob(os.path.join(HERE, "llm_sessions", "*.jsonl"))
+                                                  if not f.endswith(".prompts.jsonl")), key=os.path.getmtime)
 rows = [json.loads(l) for l in open(path, encoding="utf-8") if l.strip()]
 
 decisions = [r for r in rows if r["type"] == "decision"]
